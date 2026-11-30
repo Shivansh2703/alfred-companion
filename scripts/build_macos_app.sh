@@ -16,7 +16,7 @@ done
 rm -rf "$STAGE"
 mkdir -p "$STAGE/app" "$STAGE/daemon" "$STAGE/data" "$STAGE/tools" "$STAGE/.cache"
 cp app/alfred_app.py app/alfred.spec app/starting.html app/move_to_applications.html "$STAGE/app/"
-cp daemon/aigen.py daemon/paths.py daemon/webui.py "$STAGE/daemon/"
+cp daemon/aigen.py daemon/paths.py daemon/webui.py daemon/lookups.py "$STAGE/daemon/"
 cp data/rules.json data/purpose_labels_vanilla.json "$STAGE/data/"
 cp tools/vanilla_preflight.py "$STAGE/tools/"
 cp vanilla.lock.json "$STAGE/vanilla.lock.json"
@@ -43,7 +43,7 @@ print("app stage secret scan: no credential files, no Google-key-shaped strings"
 PY
 
 python3 -m venv "$VENV"
-"$VENV/bin/pip" install --upgrade pyinstaller
+"$VENV/bin/pip" install "pyinstaller==6.22.3"
 
 (
   cd "$STAGE"

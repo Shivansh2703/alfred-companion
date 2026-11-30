@@ -146,6 +146,10 @@ class SetupRequestDisarmed(unittest.TestCase):
 
 class CompanionWaitLoop(unittest.TestCase):
     """A4: background mode waits, never exits."""
+    def tearDown(self):
+        aigen.STATUS_FILE = None  # _run_companion points it at the data dir; never leave it there
+
+
     def test_missing_exchange_dir_waits_no_systemexit(self):
         with tempfile.TemporaryDirectory() as home:
             env = {"HOME": home}
@@ -230,6 +234,9 @@ class CompanionWaitLoop(unittest.TestCase):
 
 
 class CompanionMissingRulebookWaits(unittest.TestCase):
+    def tearDown(self):
+        aigen.STATUS_FILE = None
+
     """Box 8: load_rules() used to sys.exit() on a missing rulebook. SystemExit is a
     BaseException, so it escaped _run_companion's `except SetupError`/`except Exception`
     and killed the background companion instead of waiting. Now it's a SetupError."""
@@ -376,6 +383,22 @@ class MajorVersionGate(unittest.TestCase):
             import plistlib
             (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "9.0.1"}))
             self.assertEqual(paths.game_version(str(manifest), platform="darwin"), "9.0.1")
+
+    def test_windows_version_is_unreadable_and_gate_runs(self):
+        # owner ruling alfred-20261016-haven-windows-tag: never trust the exe version.
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "steamapps" / "appmanifest_1142710.acf"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text('"buildid"\t"9001"\n"installdir"\t\t"Game"\n')
+            with mock.patch.object(paths, "_exe_product_version", create=True, return_value="1.0.0"):
+                real = paths.game_version
+                self.assertIsNone(real(str(manifest), platform="win32"))
+                with mock.patch.object(aigen, "game_build_id_live", return_value="200"), \
+                     mock.patch.object(aigen, "find_game_manifest", return_value=str(manifest)), \
+                     mock.patch.object(aigen, "game_version", lambda m: real(m, platform="win32")), \
+                     mock.patch.object(aigen, "_built_for_major", return_value="9"):
+                    verdict, _ = aigen.build_gate("100")
+            self.assertEqual(verdict, "warn")
 
     def test_same_major_runs_with_warning(self):
         with mock.patch.object(aigen, "game_build_id_live", return_value="200"), \

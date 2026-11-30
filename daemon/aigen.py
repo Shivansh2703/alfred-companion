@@ -6,7 +6,7 @@ commands back for the mod to execute.
 Usage: daemon/aigen.py            # run: Enter in this terminal = admin sweep (v1 hotkey)
        daemon/aigen.py --dry-run  # everything except the LLM call; prints the prompt
 """
-import hashlib, json, os, re, select, ssl, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+import hashlib, inspect, json, os, re, select, ssl, subprocess, sys, tempfile, time, traceback, urllib.error, urllib.parse, urllib.request, uuid
 
 _DAEMON_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DAEMON_DIR not in sys.path:
@@ -14,12 +14,13 @@ if _DAEMON_DIR not in sys.path:
 from paths import (SetupError, check_setup, companion_manifest, data_dir, discover_exchange_dir,
                     find_game_manifest, game_build_id, game_version, write_exchange_hint)
 import webui
+import lookups
 
 ROOT = os.path.dirname(_DAEMON_DIR)
 EXCHANGE = discover_exchange_dir(required=False)
 RULES = os.path.join(ROOT, "data", "rules.json")
 PURPOSE_LABELS = os.path.join(ROOT, "data", "purpose_labels_vanilla.json")
-STATE = DEV_HOOK = TRIGGER = COMMANDS = CANDIDATES = None
+STATE = TRIGGER = COMMANDS = CANDIDATES = None
 SWEEP_REQUEST = CHAT_REQUEST = CHAT_REPLY = SETUP_REQUEST = EXECUTED = None
 # TRANSCRIPT (not just the latest reply) — the in-game panel reads its scrollback straight out
 # of this file, so no new exchange file has to exist before the game boots (Feral
@@ -41,7 +42,6 @@ PAYBACK_MIN_GOLD = 5
 PURPOSES = {"income", "growth", "public_order", "recruitment", "settlement_defence"}
 STORED_PURPOSES = PURPOSES | {"unknown"}
 _ACTIVE_PROFILE = None
-_PENDING_PURPOSE = None  # daemon memory only; never reconstructed from chat history
 
 MIN_SLOT_BREADTH = 3        # permitted slot templates below which a chain is a landmark, not an option
 MAX_NEW_BUILD_OPTIONS = 8   # cheapest level-0 chains offered per empty slot, keep the prompt terse
@@ -50,11 +50,10 @@ MODEL_CONFIG = "alfred.local.json"
 
 def bind_exchange(path):
     """Point every exchange-file global at one scripts directory."""
-    global EXCHANGE, STATE, DEV_HOOK, TRIGGER, COMMANDS, CANDIDATES
+    global EXCHANGE, STATE, TRIGGER, COMMANDS, CANDIDATES
     global SWEEP_REQUEST, CHAT_REQUEST, CHAT_REPLY, SETUP_REQUEST, EXECUTED
     EXCHANGE = path or ""
     STATE = os.path.join(EXCHANGE, "aigen_state.json")
-    DEV_HOOK = os.path.join(EXCHANGE, "aigen_dev.lua")
     TRIGGER = os.path.join(EXCHANGE, "aigen_trigger.txt")
     COMMANDS = os.path.join(EXCHANGE, "aigen_commands.lua")
     CANDIDATES = os.path.join(EXCHANGE, "aigen_candidates.lua")
@@ -101,7 +100,7 @@ def load_model_config():
     if not os.path.exists(path):
         return {"provider": "claude", "model": "claude", "timeout_seconds": 240}
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             raw = json.load(f)
     except (OSError, json.JSONDecodeError) as e:
         raise ValueError(f"model config is unreadable: {e}") from e
@@ -109,8 +108,8 @@ def load_model_config():
         raise ValueError("model config must be a JSON object")
     provider = raw.get("provider")
     model = raw.get("model")
-    if provider not in ("claude", "ollama", "gemini", "openai_compatible"):
-        raise ValueError("model config provider must be claude, ollama, gemini, or openai_compatible")
+    if provider not in ("claude", "ollama", "gemini", "openai_compatible", "anthropic"):
+        raise ValueError("model config provider must be claude, ollama, gemini, openai_compatible, or anthropic")
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model config model must be a non-empty string")
     timeout = raw.get("timeout_seconds", 240)
@@ -119,6 +118,16 @@ def load_model_config():
     config = {"provider": provider, "model": model, "timeout_seconds": timeout}
     if provider == "ollama":
         config["base_url"] = _valid_base_url(raw.get("base_url", "http://127.0.0.1:11434"))
+    elif provider == "anthropic":
+        config["base_url"] = ANTHROPIC_URL
+        effort = raw.get("effort", "low")  # pre-picker configs have none: low, as before
+        if effort not in dict(webui.CLAUDE_EFFORTS):
+            raise ValueError("model config effort must be low, medium or high")
+        config["effort"] = effort
+        if raw.get("api_key_source") == "stored":
+            config["api_key_source"] = "stored"
+        else:
+            config["api_key_env"] = "ANTHROPIC_API_KEY"
     elif provider in ("gemini", "openai_compatible"):
         config["base_url"] = _valid_base_url(raw.get(
             "base_url", "https://generativelanguage.googleapis.com/v1beta/openai" if provider == "gemini" else ""))
@@ -141,6 +150,10 @@ def load_model_config():
             if effort not in ("minimal", "none", "low"):
                 raise ValueError("model config reasoning_effort must be minimal, none, or low")
             config["reasoning_effort"] = effort
+        # Tool mode, chosen by the one-call probe when he presses Save/Test (test_model);
+        # absent = prefetch only (docs/plans/2026-11-29-tool-use.md 5.2)
+        if provider == "gemini" and raw.get("tool_mode") in ("A", "B"):
+            config["tool_mode"] = raw["tool_mode"]
     return config
 
 
@@ -149,11 +162,83 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# His word 2026-11-29 00:22 ("yes" to the label; amends alfred-20261022-model-decides): the
+# model states its reading of each message first; code sends orders and settings only on
+# "request". Field order matters: intent comes before the order arrays.
+INTENTS = ("request", "question", "chat")
+
+
+def _schema_allowed():
+    """Order fields the schemas carry, from the last chat prompt's permission table (Foundry
+    rule 1: a switched-off type is not in the schema either). None (no prompt built yet, the
+    sweep/eval callers of old) = every type, today's shape."""
+    allowed = (_SCHEMA_PERMS or {}).get("allowed") or dict.fromkeys(CAPABILITIES, True)
+    en = _ACTION_ENUMS or {}
+    no_target = {"cheat_finish_build": "cheat_regions", "cheat_force_peace": "war_factions",
+                 "cheat_confederate": "confed_factions"}  # a cheat with nothing to target is not offered
+    return {"skills": allowed.get("skills"), "buildings": allowed.get("buildings"),
+            "actions": [a for a, cap in ACTION_CAP.items() if allowed.get(cap)
+                        and not (a in no_target and not en.get(no_target[a]))]}
+
+
 def _decision_schema():
-    return {"type": "object", "properties": {
-        "reply": {"type": "string"},
-        "skills": {"type": "array"}, "buildings": {"type": "array"},
-    }, "required": ["reply", "skills", "buildings"], "additionalProperties": True}
+    on = _schema_allowed()
+    props = {"intent": {"type": "string", "enum": list(INTENTS)}, "reply": {"type": "string"}}
+    props.update({k: {"type": "array"} for k in ("skills", "buildings") if on[k]})
+    # 11-29 final sweep: Gemini said "setting Eataine tax exempt" yet sent no action; with no
+    # declared field its constrained output had nowhere to put actions or settings.
+    if on["actions"]:
+        props["actions"] = {"type": "array"}
+    props["prefs"] = {"type": "object"}
+    return {"type": "object", "properties": props,
+            "required": ["intent", "reply"] + [k for k in ("skills", "buildings") if on[k]],
+            "additionalProperties": True}
+
+
+def _strict_decision_schema():
+    """OpenAI strict json_schema: closed objects, every property required, typed arrays.
+    Item keys are the ones validate() reads (cqi/skill/why; region/slot_idx/building/why) plus
+    the prompt's advisory cost. Gemini keeps the loose _decision_schema()."""
+    def obj(**props):
+        return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+    s, i = {"type": "string"}, {"type": "integer"}
+    on = _schema_allowed()
+    props = {"intent": {"type": "string", "enum": list(INTENTS)}, "reply": s}
+    if on["skills"]:
+        props["skills"] = {"type": "array", "items": obj(cqi=i, skill=s, why=s)}
+    if on["buildings"]:
+        props["buildings"] = {"type": "array", "items": obj(region=s, slot_idx=i, building=s, cost=i, why=s)}
+    if on["actions"]:
+        props["actions"] = {"type": "array", "items": _action_items_schema(obj, on["actions"])}
+    return obj(**props)
+
+
+def _action_items_schema(obj, names=None):
+    """One closed object per typed action. Region keys and army cqis are enums from the last
+    chat prompt's state (_ACTION_ENUMS); an empty or unknown list falls back to the plain type
+    (an empty enum is an invalid schema). Tech is an enum only when the dump carries a complete
+    research.available list (11-29 repack), else a plain string (the chunk checks it exists).
+    Stance is the union of the armies' stances_ok when every army has one, else all eight."""
+    en = _ACTION_ENUMS or {}
+    def one(t, vals):
+        return {"type": t, "enum": list(vals)} if vals else {"type": t}
+    s, b = {"type": "string"}, {"type": "boolean"}
+    items = {
+        "set_tax_exempt": lambda: obj(action=one("string", ["set_tax_exempt"]),
+                                      region=one("string", en.get("regions")), exempt=b, why=s),
+        "start_research": lambda: obj(action=one("string", ["start_research"]),
+                                      tech=one("string", en.get("techs")), confirm=b, why=s),
+        "set_army_stance": lambda: obj(action=one("string", ["set_army_stance"]), army=one("integer", en.get("armies")),
+                                       stance=one("string", en.get("stances") or ARMY_STANCES), why=s),
+        "cheat_add_gold": lambda: obj(action=one("string", ["cheat_add_gold"]), amount={"type": "integer"}, why=s),
+        "cheat_finish_build": lambda: obj(action=one("string", ["cheat_finish_build"]),
+                                          region=one("string", en.get("cheat_regions")), slot_idx={"type": "integer"}, why=s),
+        "cheat_force_peace": lambda: obj(action=one("string", ["cheat_force_peace"]),
+                                         faction=one("string", en.get("war_factions")), why=s),
+        "cheat_confederate": lambda: obj(action=one("string", ["cheat_confederate"]),
+                                         faction=one("string", en.get("confed_factions")), why=s)}
+    # no names = the first batch only: a cheat item is only ever built when the switch put it in `names`
+    return {"anyOf": [items[n]() for n in (names or [a for a in ACTION_CAP if a not in CHEAT_KIND])]}
 
 
 def _parse_decision(content, *, truncated=False):
@@ -167,7 +252,14 @@ def _parse_decision(content, *, truncated=False):
     try:
         decision = json.loads(text)
     except json.JSONDecodeError as e:
-        raise ValueError("model response is not valid JSON") from e
+        # A model without enforced structure sometimes wraps the object in a sentence.
+        a, b = text.find("{"), text.rfind("}")
+        try:
+            decision = json.loads(text[a:b + 1]) if 0 <= a < b else None
+        except json.JSONDecodeError:
+            decision = None
+        if decision is None:
+            raise ValueError("model response is not valid JSON") from e
     if not isinstance(decision, dict):
         raise ValueError("model response must be a JSON object")
     return decision
@@ -189,6 +281,56 @@ def _ssl_context(cadata=None, runner=None):
     return ctx
 
 
+ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+
+
+def _anthropic_decision_schema():
+    """The strict shape plus the optional "prefs" field the chat instructions offer
+    (alfred-20261022-prefs-model-decides); a closed schema without it would make settings
+    changes impossible on this provider. Values are clamped in apply_model_prefs anyway."""
+    schema = _strict_decision_schema()
+    # no cheats key: cheats turn on only on the settings page, with his confirm
+    schema["properties"]["prefs"] = {
+        "type": "object", "additionalProperties": False,
+        "properties": {"reserve_floor": {"type": "integer"},
+                       "stance": {"type": "string", "enum": sorted(STANCES)},
+                       "autonomy": {"type": "integer", "enum": sorted(AUTONOMY_STEPS)},
+                       "capabilities": {"type": "object", "additionalProperties": False,
+                                        "properties": {k: {"type": "boolean"} for k in CAPABILITIES
+                                                       if k not in COMING_ORDERS}}}}
+    if "diplomacy" not in COMING_ORDERS:  # 11-30 paid test: Sonnet set these and said diplomacy was on
+        schema["properties"]["prefs"]["properties"]["diplomacy_orders"] = {
+            "type": "object", "additionalProperties": False,
+            "properties": {k: {"type": "boolean"} for k in DIPLOMACY_ORDERS}}
+    return schema
+
+
+def _anthropic_call(config, system, prompt, timeout):
+    """Claude via the Messages API, stdlib HTTP like every other provider here (the app ships
+    with no third-party libraries on Mac or Windows). Structured output pins the JSON shape;
+    thinking stays on (current models reject turning it off) at low effort for a chat reply."""
+    api_key = _stored_api_key("anthropic") if config.get("api_key_source") == "stored" \
+        else os.environ.get(config.get("api_key_env", "ANTHROPIC_API_KEY"))
+    if not api_key:
+        raise RuntimeError("configured API key is unavailable; no commands were issued")
+    payload = {"model": config["model"], "max_tokens": 8000, "system": system,
+               "messages": [{"role": "user", "content": prompt}],
+               "output_config": {"effort": config.get("effort", "low"),
+                                 "format": {"type": "json_schema", "schema": _anthropic_decision_schema()}}}
+    response = _http_json(config["base_url"], payload, timeout,
+                          {"x-api-key": api_key, "anthropic-version": "2026-10-21"})
+    if not isinstance(response, dict):
+        raise RuntimeError("model service returned no message; no commands were issued")
+    stop = response.get("stop_reason")
+    if stop == "refusal":
+        raise RuntimeError("Claude declined this request; no commands were issued")
+    blocks = response.get("content") if isinstance(response.get("content"), list) else []
+    content = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+    usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
+    tokens = (usage.get("input_tokens", 0) or 0) + (usage.get("output_tokens", 0) or 0)
+    return content, stop == "max_tokens", tokens
+
+
 def _http_json(url, payload, timeout, headers=(), context=None):
     body = json.dumps(payload).encode()
     request = urllib.request.Request(url, body, {"Content-Type": "application/json", **dict(headers)})
@@ -198,37 +340,76 @@ def _http_json(url, payload, timeout, headers=(), context=None):
         with opener.open(request, timeout=timeout) as response:
             return json.loads(response.read().decode())
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"model service returned HTTP {e.code}; no commands were issued") from e
+        err = RuntimeError(f"model service returned HTTP {e.code}; no commands were issued")
+        err.status = e.code  # the tool loop ends on a 429 without retrying (plan section 7)
+        raise err from e
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
         raise RuntimeError(f"model service request failed ({type(e).__name__}); no commands were issued") from e
 
 
-def _stored_api_key():
+def _key_field(provider):
+    """One credentials file, one key per provider: Claude's key never stands in for Gemini's."""
+    return "anthropic_api_key" if provider == "anthropic" else "api_key"
+
+
+def _stored_api_key(provider="gemini"):
     try:
-        with open(_credentials_path()) as f:
-            value = json.load(f).get("api_key")
+        with open(_credentials_path(), encoding="utf-8", errors="replace") as f:
+            value = json.load(f).get(_key_field(provider))
     except (OSError, json.JSONDecodeError, AttributeError):
         return None
     return value if isinstance(value, str) and value else None
 
 
 def _atomic_write_json(path, obj, mode, text=None):
-    """Write path+'.tmp' at `mode` then os.replace over `path` — a crash or concurrent
-    reader never sees a partial file, and the mode is set before any content lands."""
+    """Write a unique temp file in the same dir at `mode` then os.replace over `path` — a
+    crash or concurrent reader never sees a partial file, and the mode is set before any
+    content lands."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w") as f:
-        f.write(text if text is not None else json.dumps(obj, indent=2, sort_keys=True) + "\n")
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    data = text if text is not None else json.dumps(obj, indent=2, sort_keys=True) + "\n"
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=os.path.basename(path) + ".tmp")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try: os.remove(tmp)
+        except OSError: pass
+        raise
+
+
+def _save_campaign_blob(path, cid, value):
+    """Set blob[cid]=value in a multi-campaign JSON file, atomically. A file that exists but
+    will not parse is moved aside (never deleted) so the other campaigns' data survives."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            blob = json.load(f)
+    except FileNotFoundError:
+        blob = {}
+    except Exception:
+        aside = f"{path}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}"
+        try: os.replace(path, aside)
+        except OSError: pass
+        print(f"  ({os.path.basename(path)} unreadable; kept as {os.path.basename(aside)})")
+        blob = {}
+    if not isinstance(blob, dict):
+        blob = {}  # a pre-B5 flat list is discarded, not merged: it has no campaign
+    blob[cid] = value
+    _atomic_write_json(path, None, 0o644, text=json.dumps(blob))
 
 
 def _write_setup_config(config, api_key=None):
     """Write only daemon-owned setup files; configuration intentionally has no secret."""
     if api_key is not None:
-        _atomic_write_json(_credentials_path(), None, 0o600,
-                            text=json.dumps({"api_key": api_key}))
+        try:
+            with open(_credentials_path(), encoding="utf-8", errors="replace") as f:
+                creds = json.load(f)
+            creds = creds if isinstance(creds, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            creds = {}
+        creds[_key_field(config.get("provider"))] = api_key
+        _atomic_write_json(_credentials_path(), None, 0o600, text=json.dumps(creds))
     _atomic_write_json(_config_path(), config, 0o600)
 
 
@@ -251,12 +432,16 @@ def parse_setup_request(text):
 def apply_setup_request(payload):
     if payload == {"action": "forget"}:
         forget_setup(); return
-    if set(payload) - {"provider", "model", "base_url", "api_key", "reasoning_effort"}:
+    if set(payload) - {"provider", "model", "base_url", "api_key", "reasoning_effort", "effort"}:
         raise ValueError("setup request has unknown fields")
     provider, model = payload.get("provider"), payload.get("model")
-    if provider not in ("gemini", "ollama", "openai_compatible") or not isinstance(model, str) or not model.strip() or len(model) > 200:
+    if provider not in ("gemini", "ollama", "openai_compatible", "anthropic") or not isinstance(model, str) or not model.strip() or len(model) > 200:
         raise ValueError("setup provider or model is invalid")
-    if provider == "gemini":
+    if provider == "anthropic":
+        base_url, effort = ANTHROPIC_URL, None
+        if model not in dict(webui.CLAUDE_MODELS) or payload.get("effort", "low") not in dict(webui.CLAUDE_EFFORTS):
+            raise ValueError("setup Claude model or effort is invalid")
+    elif provider == "gemini":
         base_url, effort = "https://generativelanguage.googleapis.com/v1beta/openai", "minimal"
     elif provider == "ollama":
         base_url, effort = "http://127.0.0.1:11434", None
@@ -271,11 +456,12 @@ def apply_setup_request(payload):
         config = {"provider": provider, "model": model, "base_url": base_url, "timeout_seconds": 240}
     else:
         if key is None:
-            key = _stored_api_key()
+            key = _stored_api_key(provider)
         if not isinstance(key, str) or not key or len(key) > 1000:
             raise ValueError("setup API key is invalid")
         config = {"provider": provider, "model": model, "base_url": base_url, "api_key_source": "stored", "timeout_seconds": 240}
         if effort is not None: config["reasoning_effort"] = effort
+        if provider == "anthropic": config["effort"] = payload.get("effort", "low")
         _write_setup_config(config, payload.get("api_key"))
         return
     _write_setup_config(config)
@@ -319,8 +505,10 @@ def request_decision(system, prompt, timeout_seconds=None):
             truncated = response.get("done_reason") == "length" if isinstance(response, dict) else False
             tokens = ((response.get("prompt_eval_count", 0) or 0) +
                       (response.get("eval_count", 0) or 0)) if isinstance(response, dict) else "unknown"
+        elif provider == "anthropic":
+            content, truncated, tokens = _anthropic_call(config, system, prompt, timeout)
         else:
-            api_key = _stored_api_key() if config.get("api_key_source") == "stored" \
+            api_key = _stored_api_key(provider) if config.get("api_key_source") == "stored" \
                 else os.environ.get(config["api_key_env"])
             if not api_key:
                 raise RuntimeError("configured API key is unavailable; no commands were issued")
@@ -328,7 +516,9 @@ def request_decision(system, prompt, timeout_seconds=None):
             payload = {"model": model, "messages": [{"role": "system", "content": system},
                        {"role": "user", "content": prompt}], "temperature": 0,
                        "response_format": {"type": "json_schema", "json_schema": {
-                           "name": "alfred_decision", "strict": True, "schema": _decision_schema()}}}
+                           "name": "alfred_decision", "strict": True,
+                           "schema": _strict_decision_schema() if provider == "openai_compatible"
+                           else _decision_schema()}}}
             if config.get("reasoning_effort") is not None:
                 payload["reasoning_effort"] = config["reasoning_effort"]
             response = _http_json(url, payload, timeout,
@@ -346,6 +536,112 @@ def request_decision(system, prompt, timeout_seconds=None):
     return decision
 
 
+# ------------------------------------------------------------------ hybrid tool use
+# His word 2026-11-29 00:56 "yea agreed hybrid. try to keep it fast ~5 secs"; plan
+# docs/plans/2026-11-29-tool-use.md. The chat path asks through request_with_tools; every other
+# caller keeps request_decision's one-call contract.
+BUDGETED_PROVIDERS = ("gemini", "anthropic", "openai_compatible")  # the ~5 s path (not the CLI, not Ollama)
+_LAST_TRACE = None  # the last chat model call's tool trace (rounds, lookups, tuples, elapsed)
+
+
+def tool_mode(config):
+    """"anthropic", "A", "B" or None (prefetch only). Gemini needs the Save/Test probe first;
+    the claude CLI eval path would need an MCP server and stays prefetch only."""
+    if config.get("provider") == "anthropic":
+        return "anthropic"
+    if config.get("provider") == "gemini":
+        return config.get("tool_mode")
+    return None
+
+
+def _api_key(config):
+    key = (_stored_api_key(config["provider"]) if config.get("api_key_source") == "stored"
+           else os.environ.get(config.get("api_key_env") or ""))
+    if not key:
+        raise RuntimeError("configured API key is unavailable; no commands were issued")
+    return key
+
+
+def _tool_adapter(config, system, prompt, mode=None, timeout=None):
+    mode = mode or tool_mode(config)
+    key, timeout = _api_key(config), timeout or config["timeout_seconds"]
+    if mode == "anthropic":
+        post = lambda url, payload: _http_json(url, payload, timeout,
+                                               {"x-api-key": key, "anthropic-version": "2026-10-21"})
+        return lookups.AnthropicAdapter(post, config["base_url"], config["model"], system, prompt,
+                                        _anthropic_decision_schema(), effort=config.get("effort", "low"))
+    post = lambda url, payload: _http_json(url, payload, timeout, {"Authorization": "Bearer " + key})
+    return lookups.OpenAIAdapter(post, config["base_url"] + "/chat/completions", config["model"], system,
+                                 prompt, _decision_schema(), mode, config.get("reasoning_effort"))
+
+
+def request_with_tools(system, prompt, ctx, on_round=None, clock=time.monotonic):
+    """request_decision plus up to 2 rounds of local read-only lookups inside a 4.5 s budget.
+    -> (decision, lookup tuples, trace). No tool mode (CLI, Ollama, unprobed Gemini) or no ctx:
+    exactly request_decision(system, prompt), trace None."""
+    global _LAST_TRACE
+    _LAST_TRACE = None
+    config = load_model_config()
+    mode = tool_mode(config)
+    if mode is None or ctx is None:
+        return request_decision(system, prompt), [], None
+    started = time.monotonic()
+    try:
+        decision, tuples, trace = lookups.run_loop(
+            _tool_adapter(config, system + lookups.TOOLS_NOTE, prompt, mode), ctx, _parse_decision,
+            clock=clock, on_round=on_round)
+    except RuntimeError as e:
+        if getattr(e, "status", None) != 400:
+            raise
+        # the tool payload or its history was rejected (never measured live): the plain call
+        # still answers, so a tool-shape bug costs the lookups, never the reply
+        print(f"tools: HTTP 400 from provider={config['provider']} mode={mode}; plain call instead")
+        return request_decision(system, prompt), [], None
+    trace["tuples"] = tuples
+    _LAST_TRACE = trace
+    calls = trace["model_calls"]
+    print(f"model provider={config['provider']} model={config['model']} tools={mode} "
+          f"elapsed={time.monotonic() - started:.1f}s calls={len(calls)} rounds={trace['rounds']} "
+          f"lookups={','.join(x['name'] for x in trace['lookups']) or '-'} budget_cut={trace['budget_cut']} "
+          f"tokens={sum(c['tokens'] or 0 for c in calls)}")
+    return decision, tuples, trace
+
+
+TOOL_PROBE_PROMPT = 'Call find_name with query "Lothern" and kind "region".'
+
+
+def probe_tool_mode(config):
+    """ONE Gemini call carrying tools AND response_format (plan 5.2). -> (mode, decision, error):
+    a tool call back = "A"; JSON that ignored the tools = "B" (decision kept for the model
+    check); HTTP 400 = "B" pending the plain probe; anything else = no mode (prefetch only).
+    Runs only from test_model (his Save or Test press), never at startup."""
+    try:
+        r = _tool_adapter(config, PROBE_SYSTEM, TOOL_PROBE_PROMPT, "A", PROBE_TIMEOUT).call(True)
+    except RuntimeError as e:
+        return ("B" if getattr(e, "status", None) == 400 else None), None, e
+    if r.calls:
+        return "A", None, None
+    try:
+        return "B", _parse_decision(r.text, truncated=r.truncated), None
+    except (ValueError, RuntimeError) as e:
+        return None, None, e
+
+
+def _save_tool_mode(mode):
+    """Record (or clear) the probed mode in the config file beside reasoning_effort."""
+    try:
+        with open(_config_path(), encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(raw, dict) or raw.get("tool_mode") == mode:
+        return
+    raw.pop("tool_mode", None)
+    if mode:
+        raw["tool_mode"] = mode
+    _atomic_write_json(_config_path(), raw, 0o600)
+
+
 PROBE_SYSTEM = "Return only a JSON object."
 PROBE_PROMPT = 'Return {"reply":"ok","skills":[],"buildings":[]}.'
 PROBE_TIMEOUT = 30
@@ -355,17 +651,86 @@ _PROBE = None  # ((provider, model), ok, message) — one live call per helper s
 def _redact_probe_text(text):
     if not isinstance(text, str):
         return str(text)
-    key = _stored_api_key()
-    if key:
-        text = text.replace(key, "[redacted]")
-    for env_name in ("GEMINI_API_KEY", "OPENAI_API_KEY"):
+    for key in (_stored_api_key("gemini"), _stored_api_key("anthropic")):
+        if key:
+            text = text.replace(key, "[redacted]")
+    for env_name in ("GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
         val = os.environ.get(env_name)
         if val:
             text = text.replace(val, "[redacted]")
     return text
 
 
+# Home page (plan docs/plans/2026-11-30-ui-build-plan.md): one classifier for both the chat-time
+# problem alert (last_error) and the Save and test result line.
+_PROBE_KIND = None  # kind of the last failed test: key / busy / net / ollama / other
+STATUS_FILE = None  # set by _run_companion only, so tests and the dev loop never write his data dir
+
+
+def _config_provider():
+    try:
+        return load_model_config().get("provider")
+    except Exception:
+        return None
+
+
+def _error_kind(exc, provider=None):
+    """key (401/403), busy (429, Claude's 529), ollama (Ollama not answering), net (no
+    connection), other. Walks the cause chain: _http_json wraps HTTPError in RuntimeError."""
+    text, code, offline, e = "", None, False, exc
+    for _ in range(6):
+        if e is None:
+            break
+        text += " " + str(e)
+        if code is None:
+            code = getattr(e, "status", None) if not isinstance(e, urllib.error.HTTPError) else e.code
+        if isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError)) \
+                and not isinstance(e, urllib.error.HTTPError):
+            offline = True
+        e = e.__cause__ or e.__context__
+    if code is None:
+        m = re.search(r"HTTP (\d{3})", text)
+        code = int(m.group(1)) if m else None
+    if code in (401, 403) or "API key is unavailable" in text:
+        return "key"
+    if code in (429, 529):
+        return "busy"
+    if offline or "request failed" in text or "timed out" in text.lower():
+        return "ollama" if provider == "ollama" else "net"
+    return "other"
+
+
+def note_provider(ok, kind=None, provider=None):
+    """Record a provider call's outcome for the page: last_error {kind, provider, time} on a
+    failure, last_ok on a success (which clears the alert). Fail-soft; no-op outside the app."""
+    if not STATUS_FILE:
+        return
+    try:
+        status = _read_object(STATUS_FILE)
+        if ok:
+            status["last_ok"] = time.time()
+        else:
+            status["last_error"] = {"kind": kind or "other", "provider": provider, "time": time.time()}
+        _atomic_write_json(STATUS_FILE, status, 0o600)
+    except Exception as e:
+        print(f"  (status not saved: {e})")
+
+
+def last_error():
+    """The chat-time provider error, only while it is newer than the last success."""
+    status = _read_object(STATUS_FILE) if STATUS_FILE else {}
+    err = status.get("last_error")
+    if not isinstance(err, dict) or not isinstance(err.get("time"), (int, float)):
+        return None
+    ok_at = status.get("last_ok")
+    if isinstance(ok_at, (int, float)) and ok_at >= err["time"]:
+        return None
+    return {"kind": err.get("kind"), "provider": err.get("provider")}
+
+
 def _probe_message(exc):
+    global _PROBE_KIND
+    _PROBE_KIND = _error_kind(exc, _config_provider())
     text = _redact_probe_text(str(exc))
     if "HTTP 401" in text or "HTTP 403" in text:
         return "The model rejected the API key. Check it and Save again."
@@ -400,36 +765,122 @@ def probe_model():
 
 def test_model():
     """Run and cache the same harmless probe used by readiness checks and the dashboard."""
-    global _PROBE
+    global _PROBE, _PROBE_KIND
+    _PROBE_KIND = None
     try:
         config = load_model_config()
     except ValueError as e:
+        _PROBE_KIND = "key" if "key" in str(e).lower() else "other"
         return False, str(e)
     if config["provider"] == "claude":
         return False, "Set your model and API key, then Save."
-    ok, message = probe_model()
+    if config["provider"] == "gemini":
+        ok, message = _test_gemini(config)
+    else:
+        ok, message = probe_model()
     _PROBE = ((config["provider"], config["model"]), ok, message)
+    if ok:
+        _PROBE_KIND = None
+        note_provider(True)
+    elif _PROBE_KIND is None:
+        _PROBE_KIND = "other"
     return ok, message
 
 
-def forget_api_key():
-    """Forget only the saved secret; provider choice and campaign data stay intact."""
-    global _PROBE
+def _test_gemini(config):
+    """The model check and the tool-mode probe in one call when the endpoint takes tools plus
+    response_format (the common case); a 400 falls back to the plain probe, and Mode B is kept
+    only if that passes. Any failure clears the mode: prefetch only until the next Save/Test."""
     try:
-        os.remove(_credentials_path())
-    except FileNotFoundError:
-        pass
+        mode, decision, err = probe_tool_mode(config)
+    except RuntimeError as e:  # e.g. no API key
+        mode, decision, err = None, None, e
+    if mode == "A":
+        ok, message = True, "model check passed"
+    elif mode == "B" and err is None:
+        ok = isinstance(decision, dict) and "reply" in decision
+        message = "model check passed" if ok else "The model replied, but not in the shape Alfred needs."
+    elif mode == "B":
+        ok, message = probe_model()
+    else:
+        ok, message = False, _probe_message(err)
+    _save_tool_mode(mode if ok else None)
+    return ok, message
+
+
+def forget_api_key(provider=None):
+    """Forget only the saved secret; provider choice and campaign data stay intact. With a
+    provider, only that provider's key goes (the page's Forget key is per provider)."""
+    global _PROBE
+    if provider is None:
+        try:
+            os.remove(_credentials_path())
+        except FileNotFoundError:
+            pass
+    else:
+        try:
+            with open(_credentials_path(), encoding="utf-8", errors="replace") as f:
+                creds = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            creds = None
+        if isinstance(creds, dict) and _key_field(provider) in creds:
+            creds.pop(_key_field(provider))
+            _atomic_write_json(_credentials_path(), None, 0o600, text=json.dumps(creds))
+        if provider != _config_provider():
+            return  # the active setup's probe still holds: no fresh paid probe on the next page
     _PROBE = None
 
 
-def save_setup(payload):
-    """Write setup, then always run the test prompt (forget clears the cache and does not call)."""
-    global _PROBE
-    apply_setup_request(payload)
-    if payload == {"action": "forget"}:
-        _PROBE = None
+def _read_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def _restore_bytes(path, data):
+    if data is None:
+        try: os.remove(path)
+        except FileNotFoundError: pass
         return
-    test_model()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=os.path.basename(path) + ".tmp")
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def save_setup(payload):
+    """Write setup and run the test prompt; keep it only if the test passes (plan: "Provider,
+    model, thinking time and key are saved only if the test passes"). On a fail the old config,
+    credentials and probe come back byte for byte. Returns (ok, kind, message); kind is the
+    failure class for the page's result line (key / busy / net / ollama / other)."""
+    global _PROBE
+    if payload == {"action": "forget"}:
+        apply_setup_request(payload)
+        _PROBE = None
+        return True, None, ""
+    saved = {p: _read_bytes(p) for p in (_config_path(), _credentials_path())}
+    old_probe = _PROBE
+    apply_setup_request(payload)  # a ValueError raises before anything is written
+    ok, message = test_model()
+    if ok:
+        return True, None, message
+    kind = _PROBE_KIND or "other"
+    for path, data in saved.items():
+        _restore_bytes(path, data)
+    _PROBE = old_probe
+    return False, kind, message
+
+
+def save_reserve(cid, value):
+    """The page's reserve field: per campaign, never below RESERVE_FLOOR_MIN."""
+    prefs = load_prefs(cid)
+    prefs["reserve_floor"] = max(int(value), RESERVE_FLOOR_MIN)
+    save_prefs(cid, prefs)
+    return prefs["reserve_floor"]
 
 
 def ready_status():
@@ -612,7 +1063,7 @@ def _opening_plan(state):
     A plan for another faction or another mod set is worse than no plan, so both are
     checked rather than assumed. Fails soft to None."""
     try:
-        with open(OPENING_PLAN) as f:
+        with open(OPENING_PLAN, encoding="utf-8", errors="replace") as f:
             p = json.load(f)
     except Exception:
         return None
@@ -781,7 +1232,7 @@ def active_profile():
             raise RuntimeError("companion preset is not vanilla — refusing to start")
         return "vanilla"
     try:
-        with open(PROFILE_FILE) as f:
+        with open(PROFILE_FILE, encoding="utf-8", errors="replace") as f:
             name = f.read().strip()
         if name:
             return name
@@ -849,110 +1300,6 @@ def purpose_labels(profile=None):
     return chains
 
 
-def recruitment_policy(profile=None):
-    """The reviewed, small recruitment vocabulary; source unit identity remains in rules."""
-    profile = profile if profile is not None else _ACTIVE_PROFILE
-    if profile != "vanilla":
-        return None
-    try:
-        with open(PURPOSE_LABELS) as f:
-            registry = json.load(f)
-    except (OSError, ValueError):
-        return None
-    aliases, roles = registry.get("recruitment_unit_aliases"), registry.get("recruitment_role_map")
-    if aliases is None:
-        aliases = {}
-    if roles is None:
-        roles = {}
-    if not isinstance(aliases, dict) or not isinstance(roles, dict) or not all(
-            isinstance(name, str) and isinstance(keys, list)
-            and all(isinstance(key, str) for key in keys) for name, keys in aliases.items()):
-        return None
-    if not all(isinstance(role, str) and isinstance(matches, list) and matches and all(
-            isinstance(match, dict) and set(match).issubset({"class", "category"})
-            and bool(match) and all(isinstance(value, str) for value in match.values())
-            for match in matches) for role, matches in roles.items()):
-        return None
-    return {"unit_aliases": aliases, "role_map": roles}
-
-
-def _purpose_request(purpose):
-    """Return the small immutable request shape, rejecting malformed caller input."""
-    if isinstance(purpose, str):
-        return {"purpose": purpose} if purpose in PURPOSES else None
-    if not isinstance(purpose, dict) or not isinstance(purpose.get("purpose"), str):
-        return None
-    if purpose["purpose"] not in PURPOSES:
-        return None
-    request = {"purpose": purpose["purpose"]}
-    target = purpose.get("target")
-    if target is not None:
-        if not isinstance(target, dict) or set(target) != {"kind", "value"} \
-           or target.get("kind") not in {"unit", "role"} or not isinstance(target.get("value"), str):
-            return None
-        request["target"] = {"kind": target["kind"], "value": target["value"]}
-    if request["purpose"] != "recruitment" and len(request) != 1:
-        return None
-    if request["purpose"] == "recruitment" and "target" not in request:
-        return None
-    return request
-
-
-def _request_label(request):
-    request = _purpose_request(request) or {}
-    target = request.get("target") or {}
-    return (target.get("value") or request.get("purpose") or "building").replace("_", " ")
-
-
-def _unit_name(value):
-    return re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
-
-
-def _level_units(rules, building):
-    units = ((rules.get("units") or {}).get("by_building") or {}).get(building)
-    stats = ((rules.get("units") or {}).get("stats") or {})
-    if not isinstance(units, list) or not isinstance(stats, dict):
-        return ()
-    return tuple((key, stats.get(key)) for key in units if isinstance(key, str)
-                 and isinstance(stats.get(key), dict))
-
-
-def _matches_role(stats, matches):
-    return any(all(stats.get(field) == value for field, value in match.items()) for match in matches)
-
-
-def _matches_role_for_units(units, matches):
-    return isinstance(matches, list) and any(_matches_role(stats, matches) for _key, stats in units)
-
-
-def purpose_options(rules, options, purpose, profile=None):
-    """The one immutable legal subset for an exact reviewed request, or None if unbound."""
-    labels, policy = purpose_labels(profile), recruitment_policy(profile)
-    request = _purpose_request(purpose)
-    if labels is None or request is None:
-        return None
-    selected = []
-    for option in options:
-        label = labels.get(_chain_of(option["building"], rules)) or {}
-        if label.get("purpose") != request["purpose"]:
-            continue
-        if request["purpose"] == "recruitment":
-            if policy is None:
-                continue
-            target = request["target"]
-            units = _level_units(rules, option["building"])
-            if target["kind"] == "unit":
-                value = _unit_name(target["value"])
-                aliases = {_unit_name(name): keys for name, keys in policy["unit_aliases"].items()}
-                if not any(key == target["value"] or _unit_name(stats.get("name")) == value
-                           or key in aliases.get(value, ()) for key, stats in units):
-                    continue
-            elif not _matches_role_for_units(units, policy["role_map"].get(target["value"])):
-                continue
-        selected.append(option)
-    return tuple(selected)
-
-
 def load_rules():
     try:
         profile = active_profile()
@@ -979,7 +1326,7 @@ def load_rules():
         # overhaul that takes the owner through his own reserve floor without saying so.
         raise SetupError(f"profile {profile!r} selected but {os.path.basename(path)} could not be "
                           f"built — run: tools/extract_db.py --profile={profile} --fresh")
-    r = json.load(open(path))
+    r = json.load(open(path, encoding="utf-8", errors="replace"))
     global _EFFECT_LABELS
     _EFFECT_LABELS = r.get("effect_labels") or {}
     global _SKILL_FX
@@ -1037,7 +1384,7 @@ def inplace_write(path, content):
     files that existed at its boot (Feral negative-lookup cache, measured 08-27).
     Half-read risk on the Lua side is self-healing: a torn commands file fails
     loadfile and is retried next tick."""
-    with open(path, "r+" if os.path.exists(path) else "w") as f:
+    with open(path, "r+" if os.path.exists(path) else "w", encoding="utf-8") as f:
         f.truncate(0)
         f.write(content)
 
@@ -1045,25 +1392,16 @@ def inplace_write(path, content):
 def ensure_exchange_files():
     """Run while the game is CLOSED (or before boot): pre-create every file the
     game-side mod will ever read, so they exist at boot and stay poll-visible."""
-    # aigen_dev.lua is on this list even though nothing writes it. It is the DEV HOOK — the
-    # file the mod loadfile()s on every load so a mod-side change can be tried with a
-    # quicksave-reload instead of a relaunch — and it is the gate this repo requires before
-    # any mod change is packed. loadfile returns nil when it is absent, so its absence is
-    # safe; but under the Feral negative-lookup cache a file that did not exist at BOOT stays
-    # invisible for the whole session, so creating it later does not help. MEASURED
-    # 2026-09-01: it was missing from the exchange directory, which would have made the gate
-    # unavailable at the next launch, exactly when three unpacked mod changes need it.
-    # An empty (comment-only) file loads to a chunk that does nothing.
+    # No aigen_dev.lua: the mod stopped loading the dev hook on 2026-11-28 (check.sh guard),
+    # so a player's folder no longer gets one.
     defaults = {TRIGGER: "init", COMMANDS: "return {}", CANDIDATES: "return {}",
                 SWEEP_REQUEST: "init", CHAT_REQUEST: "init", CHAT_REPLY: "init",
-                SETUP_REQUEST: "init", EXECUTED: "",
-                DEV_HOOK: "-- dev hook: edit me and quicksave-reload to run Lua in the "
-                          "live game.\n-- Empty on purpose; an empty chunk does nothing.\n"}
+                SETUP_REQUEST: "init", EXECUTED: ""}
     for path, content in defaults.items():
         if not os.path.exists(path):
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
             fd = os.open(path, flags, 0o600 if path == SETUP_REQUEST else 0o644)
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(content)
             print(f"  pre-created {os.path.basename(path)}")
         if path == SETUP_REQUEST:
@@ -1348,6 +1686,9 @@ def building_upgrades(rules, state):
             b = slot["building"]
             if b == "EMPTY" or b not in levels:
                 continue
+            # mid-upgrade (`constructing`): already queued, same skip as building_construction
+            if slot.get("constructing"):
+                continue
             nxt = levels[b].get("next")
             # the next level can need a bigger settlement than this region has
             if nxt and not (primary_ok(levels.get(nxt), primary_level(region, levels))
@@ -1376,11 +1717,9 @@ def building_upgrades(rules, state):
 
 def _building_available(cond_list, faction, culture=None, subculture=None):
     """rules.json availability semantics (read + verified against HEF/TK keys):
-    a building_key maps to a list of condition dicts; it's available if ANY dict is
-    either empty (no restriction) or has "faction" == ours. Dicts also carry
-    "culture"/"subculture" keys (2662 + 421 hits across the DB). A single explicit
-    qualifier may match the optional native context; ambiguous records remain refused.
-    Surprise: [{}] (unrestricted) is common on chains that are clearly faction-flavored
+    a building_key maps to a list of condition dicts (CA rows); it's available if ANY
+    dict matches, and a dict matches when every field it sets (faction, culture,
+    subculture) equals ours; an empty dict is unrestricted. Surprise: [{}] (unrestricted) is common on chains that are clearly faction-flavored
     by name — TK landmarks (wh2_dlc09_special_pyramid_settra, 6000g — harmless, priced
     out of the cheap cap), but also cheap ones (wh2_main_skv_farm_1 "skv" = Skaven,
     wh2_dlc09_tmb_growth_1 "tmb" = Tomb Kings, both 250g): real in-game restriction for
@@ -1389,18 +1728,23 @@ def _building_available(cond_list, faction, culture=None, subculture=None):
     a HEF empty slot CAN surface a cheap Skaven-flavored option here. Per the owner's
     conservative instruction this is left as-is (not invented culture/template logic);
     flagging for a human decision, not silently patched."""
-    cond_list = cond_list or []
-    for cond in cond_list:
-        if not cond or cond.get("faction") == faction:
-            return True
-    if len(cond_list) != 1:
-        return False
-    cond = cond_list[0]
-    qualifiers = [key for key in ("culture", "subculture") if cond.get(key)]
-    if len(qualifiers) != 1:
-        return False
-    return cond.get(qualifiers[0]) == {"culture": culture,
-                                       "subculture": subculture}[qualifiers[0]]
+    # CA: one row per variant; available if ANY row matches; within a row every set
+    # field must match, an empty field is a wildcard (fix1021-r3). Culture/subculture
+    # unknown (None, legacy callers) can only satisfy a row through its faction. No
+    # faction in the state at all = identity unknown: culture fields fail OPEN (the
+    # pre-existing convention; faction-locked rows are still refused).
+    ctx = {"culture": culture, "subculture": subculture}
+    allowed = False
+    for cond in cond_list or []:
+        if cond.get("faction") and cond["faction"] != faction:
+            continue
+        if all(not cond.get(k) or cond[k] == ctx[k]
+               or (cond.get("faction") and ctx[k] is None) or faction is None
+               for k in ctx):
+            if cond.get("disables"):
+                return False    # a matching disables row vetoes any allowing row
+            allowed = True
+    return allowed
 
 
 def _fx_has_positive(fx, tag):
@@ -1422,7 +1766,7 @@ def _fx_has_positive(fx, tag):
     return False
 
 
-def building_construction(rules, state):
+def building_construction(rules, state, prefs=None):
     """Empty slots: cheapest MAX_NEW_BUILD_OPTIONS level-0 chains available to our
     faction (same option set offered at every empty slot — faction doesn't vary)."""
     levels = rules["buildings"]["levels"]
@@ -1521,8 +1865,9 @@ def building_construction(rules, state):
         # actually afford, best-first — and if he can afford nothing, the cheapest anyway,
         # so he can still be told what to save for.
         key=_rank)
-    budget = state.get("treasury", 0) - max(RESERVE_FLOOR_MIN,
-                                            state.get("reserve_floor") or 0)
+    # same floor build_prompt renders and validate() enforces (chat-set floor included)
+    budget = (state.get("treasury") or 0) - effective_floor(
+        state, prefs or {"reserve_floor": RESERVE_FLOOR_MIN})
 
     _shortlist_cache = {}
 
@@ -1644,6 +1989,10 @@ def building_construction(rules, state):
         for slot in region["slots"]:
             kind = slot.get("kind")
             if slot["building"] != "EMPTY" or kind not in ("secondary", "port"):
+                continue
+            # A slot with a construction already queued reads as EMPTY. When the mod says so
+            # (`constructing`), it is occupied; an absent field changes nothing (fail open).
+            if slot.get("constructing"):
                 continue
             # BOX S: a LOCKED slot (settlement level hasn't unlocked it yet, mod-side
             # region:settlement():active_secondary_slots()) reads as EMPTY but the game
@@ -2238,9 +2587,8 @@ def situation_lines(state, rules=None, cap_armies=4):
     return lines
 
 
-def build_prompt(rules, state, journal=(), prefs=None, intent="both", purpose=None):
-    prefs = prefs or {"stance": "balanced", "reserve_floor": RESERVE_FLOOR_MIN,
-                       "capabilities": dict(CAP_DEFAULTS)}
+def build_prompt(rules, state, journal=(), prefs=None):
+    prefs = prefs or default_prefs()
     floor = effective_floor(state, prefs)
     # .get, not [] — a state dump missing a key must degrade, never crash the daemon.
     # MEASURED 2026-09-01 in a robustness pass: a dump without 'income' or 'turn' raised
@@ -2248,7 +2596,8 @@ def build_prompt(rules, state, journal=(), prefs=None, intent="both", purpose=No
     # mid-write, produces exactly that.
     lines = [f"Turn {state.get('turn', '?')}. "
              f"Faction {_faction_name(state, state.get('faction', 'unknown'))}. "
-             f"Treasury {state.get('treasury', 0)} (reserve floor {floor}), "
+             f"Treasury {state.get('treasury', 0)} (reserve floor {floor}, "
+             f"spendable {_spendable(state, floor)}), "
              f"income {state.get('income', '?')}, net {state.get('net_income', '?')}."]
     # BOX D1 (M2 dump: trade_value, upkeep_income_percent, influence, losing_money). Every
     # field is optional and omitted when absent, so an old dump's header is untouched.
@@ -2274,14 +2623,13 @@ def build_prompt(rules, state, journal=(), prefs=None, intent="both", purpose=No
         lines[0] += " " + ", ".join(_hdr) + "."
     if prefs.get("stance", "balanced") != "balanced":
         lines.append("PLAYER PREFERENCE: " + STANCES[prefs["stance"]])
-    caps = clamp_caps(prefs.get("capabilities"))
+    perms = permissions(prefs)
+    caps = perms["allowed"]  # the one permission table (dial, switches), never the raw prefs
     lines.append(TONE_LINE)
-    # An unchecked capability is not mentioned, not offered, and not explained. Telling him
-    # "you may not do X" is still telling him X exists, and he will suggest it in prose.
-    off = [k for k in CAPABILITIES if not caps[k]]
-    if off:
-        lines.append("PERMITTED: " + (", ".join(
-            CAPABILITIES[k][0] for k in CAPABILITIES if caps[k]) or "nothing at all"))
+    # Foundry rule 4 (11-30): a switched-off type's options are not in the prompt at all; one
+    # short line names what is off so he can be told "it is off here" without the option text.
+    if off_line(perms):
+        lines.append(off_line(perms))
     # B6a: this campaign's own measured record. Kept to one line — it is context, and the
     # sweep prompt has a hard-won token budget (19.8k -> 3.5k, 2026-08-31).
     # rows from a later turn than the one on screen belong to a save that was rolled back
@@ -2320,11 +2668,9 @@ def build_prompt(rules, state, journal=(), prefs=None, intent="both", purpose=No
     movers = region_movers(journal)
     if movers:
         lines.append("REGION OUTPUT: " + movers)
-    show_skill_options = intent in ("skills", "both")
-    show_building_options = intent in ("buildings", "both")
-    lines.append("\nCharacters with unspent skill points — role and existing build"
-                 + (", and LEGAL options (pick in-role, continue lines already started):"
-                    if show_skill_options else ":"))
+    if caps["skills"]:
+        lines.append("\nCharacters with unspent skill points — role and existing build, and LEGAL "
+                     "options (pick in-role, continue lines already started):")
     n_chars = 0
     # CAPABILITY GATE, done by emptying the list rather than by branching around the section:
     # the renderer below already handles "no characters" and prints "- none", so switching
@@ -2339,12 +2685,15 @@ def build_prompt(rules, state, journal=(), prefs=None, intent="both", purpose=No
     # character's loyalty() call, if it even returns a number, describes nothing the player
     # sees in the UI, so the daemon (not the mod) decides whether to show it.
     _loyalty_culture = any(t in (state.get("faction") or "") for t in ("_def_", "_skv_", "_cst_"))
+    unk_lines = []  # lords whose points were not reported: own heading, never "unspent points"
     for c in _chars:
         pts = c.get("points")
-        if pts in (None, "unknown", 0):
+        unknown_pts = _points_unknown(c)
+        out = unk_lines if unknown_pts else lines
+        if pts is None or (pts == 0 and not unknown_pts):
             continue
-        opts = legal_skills(rules, c, state) if show_skill_options else ()
-        if show_skill_options and not opts:
+        opts = legal_skills(rules, c, state)
+        if not opts:
             continue
         n_chars += 1
         taken = c["skills"] if isinstance(c.get("skills"), list) else []
@@ -2362,44 +2711,43 @@ def build_prompt(rules, state, journal=(), prefs=None, intent="both", purpose=No
         loyalty_str = ""
         if _loyalty_culture and isinstance(c.get("loyalty"), (int, float)):
             loyalty_str = f", loyalty {int(c['loyalty'])}"
-        lines.append(f"- cqi={c['cqi']} {c.get('name_display') or c['name']} "
-                     f"({c['subtype']}, rank {c['rank']}, "
-                     f"{pts} points{loyalty_str})")
-        lines.append(f"    taken: {taken_str}")
-        if show_skill_options:
-            lines.append(f"    options: {opts_str}")
-    if n_chars == 0:
-        lines.append("- none" if caps["skills"]
-                     else "- skill spending is switched off by the player")
+        out.append(f"- cqi={c['cqi']} {c.get('name_display') or c['name']} "
+                   f"({c['subtype']}, rank {c['rank']}"
+                   + ("" if unknown_pts else f", {pts} points") + f"{loyalty_str})")
+        out.append(f"    taken: {taken_str}")
+        out.append(f"    options: {opts_str}")
+    if unk_lines:
+        lines.append("\nLords whose points the game did not report (you may spend at most "
+                     f"{UNKNOWN_POINTS_CAP} each; do not say they have points waiting or ready):")
+        lines.extend(unk_lines)
+    if n_chars == 0 and caps["skills"]:
+        lines.append("- none")
     # CAPABILITY GATE for buildings, at the ONE place the option list is built. `ups` is both
     # what the prompt renders and what validate() builds its legal set from, so emptying it
     # here switches off the suggestion and the permission together — they cannot drift apart.
-    ups = ((building_upgrades(rules, state) + building_construction(rules, state))
+    ups = ((building_upgrades(rules, state) + building_construction(rules, state, prefs))
            if caps["buildings"] else [])
-    if purpose is not None:
-        # This exact tuple is both rendered and later validated.  Never regenerate it for a
-        # retry: a changed state/option list would let a response escape the reviewed subset.
-        ups = purpose_options(rules, ups, purpose)
-        if ups is None:
-            ups = ()
-            lines.append("BUILDING PURPOSE GUARD: reviewed Vanilla labels are unavailable; do not issue a building order.")
-        else:
-            lines.append(f"BUILDING PURPOSE GUARD: issue building commands only for {_request_label(purpose)} from the listed options.")
-    # 2026-09-17 affordability (alfred-20260917-faction-rules-affordability, owner: "treasury
-    # empty = attrition"): an option costing more than treasury-minus-floor was rendered and
-    # offered as a pick same as any other, with no signal it would be refused. `afford_ups` is
-    # the RENDER-ONLY subset below — `ups` itself is returned unfiltered, so a named pick of an
-    # option that's legal-but-over-budget still falls through validate()'s existing reserve-
-    # floor branch (real reason, FALSE_CLAIM re-ask) instead of the silent "not enumerated" one
-    # a hallucinated building gets; only what's OFFERED as a suggestion changes here.
-    afford_ups = ups
-    if ups:
-        budget = (state.get("treasury") or 0) - floor
-        afford_ups = [u for u in ups if u["cost"] <= budget]
-        if not afford_ups:
-            lines.append(f"BUILDING OPTIONS: none affordable right now — treasury "
-                         f"{state.get('treasury', 0)}, reserve {floor}. Tell him to save up; "
-                         f"do not list or propose any building.")
+    # Single source for offers AND validate(): a slot that already has a building order for
+    # this campaign+turn takes no OTHER building (the dump still calls it EMPTY). The exact
+    # building already ordered stays listed so the existing "already sent" paths can name it.
+    _busy = slots_ordered_this_turn(campaign_id(state), state.get("turn"))
+    if _busy:
+        ups = [u for u in ups if u["building"] in _busy.get((u["region"], u["slot_idx"]),
+                                                            {u["building"]})]
+    # RENDER-ONLY: a slot already ordered this turn is not offered again (its region line says
+    # so); `ups` keeps it so validate() names it "order already sent this turn".
+    show_ups = [u for u in ups if (u["region"], u["slot_idx"]) not in _busy]
+    budget = (state.get("treasury") or 0) - floor
+    labels = purpose_labels() or {}
+
+    def _facts(u):
+        """Printed facts, never a veto (alfred-20261022-softcut-overrides items 2 and 4): the
+        reviewed purpose label, and how far over his reserve floor the option would go."""
+        purpose = (labels.get(_chain_of(u["building"], rules)) or {}).get("purpose")
+        over = u["cost"] - budget
+        return ((f", purpose {purpose.replace('_', ' ')}"
+                 if purpose and purpose != "unknown" else "")
+                + (f", over your reserve by {over}" if over > 0 else ""))
     # CA scores a building against the province it goes in, not in isolation (450 rows,
     # 319 of them negative). Computed once here and attached to every option line below.
     verdicts = synergy_verdicts(state, rules)
@@ -2418,9 +2766,8 @@ def build_prompt(rules, state, journal=(), prefs=None, intent="both", purpose=No
             faction_counts[ch] = faction_counts.get(ch, 0) + 1
             pc[ch] = pc.get(ch, 0) + 1
 
-    lines.append("\nBuildings by province (existing chains + empty slots"
-                 + (", then UPGRADE/NEW options — so the LLM can diversify instead of "
-                    "judging slots blind):" if show_building_options else "):"))
+    lines.append("\nBuildings by province (existing chains + empty slots, then UPGRADE/NEW "
+                 "options — so the LLM can diversify instead of judging slots blind):")
     # old installed pack predates the province field (fixed pack loads at his next
     # relaunch) — fall back to region key as its own group so this never KeyErrors.
     provinces, region_prov = {}, {}
@@ -2464,68 +2811,72 @@ def build_prompt(rules, state, journal=(), prefs=None, intent="both", purpose=No
             # no upgrade below) doesn't need its full chain list re-stated every sweep — one
             # line is enough to keep it in view. A region WITH an option still gets the full
             # line, same as full mode, since that's what the [UPGRADE] lines below are about.
-            has_upgrade = any(u["region"] == region["region"] and not u["new"] for u in afford_ups)
+            has_upgrade = any(u["region"] == region["region"] and not u["new"] for u in show_ups)
             rname = _region_name(rules, region["region"])
-            rtags = _region_tags(rules, region, afford_ups)
+            rtags = _region_tags(rules, region, show_ups)
             tag_str = (" [" + ", ".join(rtags) + "]") if rtags else ""
             if not is_full and empty == 0 and not has_upgrade:
                 lines.append(f"- {rname}: {len(chains)} buildings{po_str}{tag_str}")
                 continue
             locked_str = f", {locked_n} locked" if locked_n else ""
+            sent_here = sorted({levels.get(b, {}).get("name") or b
+                                for (r, _s), bs in _busy.items() if r == region["region"]
+                                for b in bs})
+            sent_str = (f", order already sent this turn: {', '.join(sent_here)}"
+                        if sent_here else "")
             lines.append(f"- {rname}: {', '.join(chains) or 'none'} "
                          f"({empty} empty slot{'s' if empty != 1 else ''}"
-                         f"{locked_str}{po_str}){tag_str}")
-        if show_building_options:
-            for u in afford_ups:
-                if u["region"] not in region_keys:
-                    continue
-                # NEW options are rendered ONCE below, not per empty slot. Measured 2026-08-31:
-                # the same 8 buildings were repeated across 49 empty slots = 392 lines and 16,641
-                # of 19,831 prompt tokens, and B3/B8 had just made each of those lines 5x longer.
-                # The option set is identical for every empty secondary slot, so collapsing is
-                # lossless. PRESENTATION ONLY — `ups` is unchanged, so validate()'s legal set
-                # still contains every (region, slot, building) combination.
-                if u["new"]:
-                    continue
-                # CEILING, MEASURED 2026-09-01: upgrade lines are NOT capped — every upgradeable
-                # slot gets one — so the prompt grows linearly with the empire. 2 regions = 786
-                # tokens, 12 = 2464, 24 = 4491, 40 = 7193, 60 = 10571 against a 3-5k target.
-                # Deliberately left uncapped: he is on 2 regions, and every capping rule tried
-                # tonight (cheapest-first, raw priority) hid the best option before Alfred saw
-                # it, twice. A cap here would need the same ranking-and-proving work the
-                # new-build list got, and it is not worth doing before it bites. If a sweep ever
-                # reads long or adherence drops on a wide empire, this is the line to revisit —
-                # rank by _cai_adjusted and cap, the way building_construction does.
-                tag = "UPGRADE"
-                # B3: what the building DOES, straight from the game's own effect table. Before
-                # this the model saw a key and a price and nothing else, so any claim about what a
-                # building was worth came from its training memory rather than this campaign's data.
-                # Raw keys/values on purpose — GDP is an abstract contribution, not gold, and
-                # fabricating a gold figure would be quietly wrong.
-                # prompt-side trim: the rulebook keeps 6 effects, the prompt shows the top 3.
-                # Measured 2026-08-31: untrimmed fx grew this prompt 69% (11.5k -> 19.5k tokens)
-                # against a 3-5k spec target, and prompt bloat costs option adherence — the exact
-                # thing the enumerate-the-options design exists to protect.
-                fx = _fx_str(u)
-                lines.append(f"  [{tag}] region={u['region']} slot={u['slot_idx']} -> "
-                             f"{u['building']}{_disp(u)} (cost {u['cost']}"
-                             + _cai_building(u, rules)
-                             + _syn_note(u["building"], [u["region"]], verdicts, rules)
-                             + (f", {fx}" if fx else "") + ")"
-                             + _fx_scope_tag(u)
-                             + _cai_cap_tag(rules, u["building"], faction_counts, province_counts,
-                                            region_prov.get(u["region"])))
+                         f"{locked_str}{po_str}{sent_str}){tag_str}")
+        for u in show_ups:
+            if u["region"] not in region_keys:
+                continue
+            # NEW options are rendered ONCE below, not per empty slot. Measured 2026-08-31:
+            # the same 8 buildings were repeated across 49 empty slots = 392 lines and 16,641
+            # of 19,831 prompt tokens, and B3/B8 had just made each of those lines 5x longer.
+            # The option set is identical for every empty secondary slot, so collapsing is
+            # lossless. PRESENTATION ONLY — `ups` is unchanged, so validate()'s legal set
+            # still contains every (region, slot, building) combination.
+            if u["new"]:
+                continue
+            # CEILING, MEASURED 2026-09-01: upgrade lines are NOT capped — every upgradeable
+            # slot gets one — so the prompt grows linearly with the empire. 2 regions = 786
+            # tokens, 12 = 2464, 24 = 4491, 40 = 7193, 60 = 10571 against a 3-5k target.
+            # Deliberately left uncapped: he is on 2 regions, and every capping rule tried
+            # tonight (cheapest-first, raw priority) hid the best option before Alfred saw
+            # it, twice. A cap here would need the same ranking-and-proving work the
+            # new-build list got, and it is not worth doing before it bites. If a sweep ever
+            # reads long or adherence drops on a wide empire, this is the line to revisit —
+            # rank by _cai_adjusted and cap, the way building_construction does.
+            tag = "UPGRADE"
+            # B3: what the building DOES, straight from the game's own effect table. Before
+            # this the model saw a key and a price and nothing else, so any claim about what a
+            # building was worth came from its training memory rather than this campaign's data.
+            # Raw keys/values on purpose — GDP is an abstract contribution, not gold, and
+            # fabricating a gold figure would be quietly wrong.
+            # prompt-side trim: the rulebook keeps 6 effects, the prompt shows the top 3.
+            # Measured 2026-08-31: untrimmed fx grew this prompt 69% (11.5k -> 19.5k tokens)
+            # against a 3-5k spec target, and prompt bloat costs option adherence — the exact
+            # thing the enumerate-the-options design exists to protect.
+            fx = _fx_str(u)
+            lines.append(f"  [{tag}] region={u['region']} slot={u['slot_idx']} -> "
+                         f"{u['building']}{_disp(u)} (cost {u['cost']}" + _facts(u)
+                         + _cai_building(u, rules)
+                         + _syn_note(u["building"], [u["region"]], verdicts, rules)
+                         + (f", {fx}" if fx else "") + ")"
+                         + _fx_scope_tag(u)
+                         + _cai_cap_tag(rules, u["building"], faction_counts, province_counts,
+                                        region_prov.get(u["region"])))
 
     # Keep the costly explanation once per building, but print every legal command triple.
     new_opts, slots = {}, []
-    for u in afford_ups:
+    for u in show_ups:
         if not u["new"]:
             continue
         pair = (u["region"], u["slot_idx"])
         if pair not in slots:
             slots.append(pair)
         new_opts.setdefault(u["building"], []).append(u)
-    if show_building_options and new_opts:
+    if new_opts:
         by_region = {}
         for r, i in slots:
             by_region.setdefault(r, []).append(str(i))
@@ -2542,7 +2893,7 @@ def build_prompt(rules, state, journal=(), prefs=None, intent="both", purpose=No
                 for v in sorted(options, key=lambda v: (v["region"], v["slot_idx"])))
             cap_tags = { _cai_cap_tag(rules, building, faction_counts, province_counts,
                                       region_prov.get(v["region"])) for v in options }
-            lines.append(f"  [NEW] {building}{_disp(u)} (cost {u['cost']}"
+            lines.append(f"  [NEW] {building}{_disp(u)} (cost {u['cost']}" + _facts(u)
                          + _cai_building(u, rules)
                          + _syn_note(building, sorted({v["region"] for v in options}), verdicts, rules)
                          + (f", {fx}" if fx else "") + ")"
@@ -2577,35 +2928,53 @@ def headless_argv(system, prompt):
 UNKNOWN_POINTS_CAP = 1
 
 
+def _points_unknown(c):
+    """True when the point count was not really read: the mod says "unknown", or it says the
+    number came from its own counter (`points_src` == "counter", never "game") and that
+    counter shows 0, which only means nothing was counted. An absent `points_src` keeps the
+    old reading, so an older mod behaves exactly as before."""
+    pts = c.get("points")
+    return pts == "unknown" or (c.get("points_src") == "counter" and pts == 0)
+
+
 def _dropped_building_label(rules, b):
     """Player-facing label for a DROP entry — display name + region, same lookup
     _describe_option uses, so a re-ask about a dropped building reads like the rest of the
     prompt rather than a raw key."""
     levels = (rules.get("buildings") or {}).get("levels") or {}
-    name = (levels.get(b.get("building")) or {}).get("name") or b.get("building") or "a building"
-    return f"{name} at {_region_name(rules, b.get('region'))}"
+    name = (levels.get(b.get("building")) or {}).get("name") or "a building"
+    return f"{name} in {_region_name(rules, b.get('region'))}"
 
 
 def _dropped_skill_label(chars, s):
     c = chars.get(s.get("cqi"))
-    return (c.get("name") if c else None) or f"cqi {s.get('cqi')}"
+    return ((c.get("name_display") or c.get("name")) if c else None) or f"cqi {s.get('cqi')}"
 
 
-def validate(decision, rules, state, upgrade_options, prefs=None, may_act=True,
-             building_only=False, dropped=None):
-    """Belt: only enumerated choices survive (mod is the suspenders).
+def _skill_cmd_label(chars, s):
+    """"Route Marcher for Tyrion"; an unknown key is never shown raw."""
+    name = SKILL_NAMES.get(s.get("skill")) if isinstance(s.get("skill"), str) else None
+    return f"{name or 'a skill'} for {_dropped_skill_label(chars, s)}"
 
-    B7: `may_act` False drops every command regardless of legality — the player asked a
-    question, not for work. This gate is here in Python rather than only in the prompt,
-    where a stored preference or a persuasive message could talk past it.
+
+def _off_reason(perms, cap):
+    """Plain words for an order of a type the permission table does not allow."""
+    if perms["step"] == 1:
+        return "Alfred is set to advice only in this campaign; change it in Alfred's settings"
+    if cap in CORE_CAPS:
+        return (f"{cap} are switched off in Alfred's settings: turn them on there or on the Alfred "
+                "page of the Mod Configuration Tool")
+    return f"{ACTION_NAMES.get(cap, cap)} is switched off; ask me to turn it on"
+
+
+def validate(decision, rules, state, upgrade_options, prefs=None, dropped=None):
+    """Belt: only enumerated choices survive (mod is the suspenders). Hard checks only:
+    whether he asked is the model's call (alfred-20261022-model-decides).
 
     `dropped`, when given a list, gets one {"kind", "label", "reason"} entry appended per
-    command this call refuses — structured, plain-language, and label-matched to what the
-    print() lines already say — so a caller (chat()'s FALSE_CLAIM fix) can re-ask the model
-    with the real reason instead of leaving a silently-dropped order looking sent."""
+    command this call refuses, so chat()'s outcome line can say what was not sent and why."""
     cmds = []
-    prefs = prefs or {"stance": "balanced", "reserve_floor": RESERVE_FLOOR_MIN,
-                       "capabilities": dict(CAP_DEFAULTS)}
+    prefs = prefs or default_prefs()
     floor = effective_floor(state, prefs)
     # THE MODEL'S OUTPUT IS UNTRUSTED SHAPE, not just untrusted content. Everything below
     # assumes a dict of two lists of dicts, and MEASURED 2026-09-01 it threw AttributeError
@@ -2627,37 +2996,32 @@ def validate(decision, rules, state, upgrade_options, prefs=None, may_act=True,
         return [x for x in v if isinstance(x, dict)]
 
     decision = {"skills": _entries("skills"), "buildings": _entries("buildings")}
-    if building_only and decision["skills"]:
-        print(f"  DROP all {len(decision['skills'])} skill command(s): building-purpose request")
-        decision["skills"] = []
     # SECOND, INDEPENDENT CAPABILITY GATE. build_prompt already refuses to offer an unchecked
     # capability, but a gate that only exists in the prompt is a sentence the model can be
-    # talked past — the same reason the act gate and the reserve floor were moved into Python.
+    # talked past — the same reason the reserve floor lives in Python.
     # This one drops the command whatever the prompt said. Logged, never silent: a refused
     # command is indistinguishable from a completed one from outside, which is the failure
     # mode this whole file is built around.
     chars = {c["cqi"]: c for c in (state.get("characters") or [])}
-    caps = clamp_caps(prefs.get("capabilities"))
+    perms = permissions(prefs)  # the one table: switches and dial (Foundry rule 2)
     for key in ("skills", "buildings"):
-        if decision[key] and not caps[key]:
+        if decision[key] and not perms["allowed"][key]:
             print(f"  DROP all {len(decision[key])} {key} command(s): "
-                  f"{key} is switched off by the player")
+                  f"{key} not allowed in this campaign (step {perms['step']})")
             if dropped is not None:
                 for item in decision[key]:
                     label = (_dropped_building_label(rules, item) if key == "buildings"
-                             else _dropped_skill_label(chars, item))
-                    dropped.append({"kind": key[:-1], "label": label,
-                                     "reason": f"{key} are switched off in Alfred's settings — "
-                                     "turn them on in the Alfred page of the Mod "
-                                     "Configuration Tool"})
+                             else _skill_cmd_label(chars, item))
+                    dropped.append({"kind": key[:-1], "label": label, "reason": _off_reason(perms, key)})
             decision[key] = []
-    if not may_act:
-        n = len(decision.get("skills", [])) + len(decision.get("buildings", []))
-        if n:
-            print(f"  DROP all {n} command(s): the player asked a question, not for action")
-        return []
     skill_used = {}  # cqi -> accepted skill commands so far this sweep
     for s in decision.get("skills", []):
+        if not (isinstance(s.get("skill"), str) and isinstance(s.get("cqi"), (int, str))):
+            print(f"  DROP skill {s} (malformed: skill/cqi of the wrong type)")
+            if dropped is not None:
+                dropped.append({"kind": "skill", "label": "a skill order",
+                                 "reason": "the skill order was malformed (wrong field types)"})
+            continue  # a list cqi/skill is unhashable and crashed the lookups below
         c = chars.get(s.get("cqi"))
         legal = {k for k, _, _ in legal_skills(rules, c, state)} if c else set()
         cqi = s.get("cqi")
@@ -2668,7 +3032,8 @@ def validate(decision, rules, state, upgrade_options, prefs=None, may_act=True,
         # model could stack any number of skills on one character. Unknown now means the
         # most conservative real answer: at most one skill this sweep.
         is_legal = bool(c and s.get("skill") in legal)
-        cap = pts if isinstance(pts, int) else UNKNOWN_POINTS_CAP
+        cap = (UNKNOWN_POINTS_CAP if c and _points_unknown(c)
+               else pts if isinstance(pts, int) else UNKNOWN_POINTS_CAP)
         under_cap = skill_used.get(cqi, 0) < cap
         # A SKILL CANNOT BE LEVELLED PAST ITS LAST LEVEL. The point cap alone does not stop
         # two points going into one skill that has only one level left: it counts points per
@@ -2692,24 +3057,24 @@ def validate(decision, rules, state, upgrade_options, prefs=None, may_act=True,
         elif not is_legal:
             print(f"  DROP skill {s} (not in enumerated options)")
             if dropped is not None:
-                dropped.append({"kind": "skill", "label": _dropped_skill_label(chars, s),
-                                 "reason": f"no such skill option for "
-                                 f"{_dropped_skill_label(chars, s)}"})
+                dropped.append({"kind": "skill", "label": _skill_cmd_label(chars, s),
+                                 "reason": "not a legal skill for that lord now"})
         elif not under_levels:
             print(f"  DROP skill {s} (only {room} level(s) left in that skill)")
             if dropped is not None:
-                dropped.append({"kind": "skill", "label": _dropped_skill_label(chars, s),
+                dropped.append({"kind": "skill", "label": _skill_cmd_label(chars, s),
                                  "reason": "already at the highest level"})
         else:
             print(f"  DROP skill {s} (exceeds {cqi}'s {pts} skill points this sweep)")
             if dropped is not None:
-                dropped.append({"kind": "skill", "label": _dropped_skill_label(chars, s),
+                dropped.append({"kind": "skill", "label": _skill_cmd_label(chars, s),
                                  "reason": "no skill points left this sweep"})
     legal_ups = {(u["region"], u["slot_idx"], u["building"]) for u in upgrade_options}
     sieged_regions = {r.get("region") for r in (state.get("regions") or [])
                       if r.get("under_siege") is True}
     budget = state.get("treasury") or 0
     used_slots = set()  # (region, slot_idx): first accepted command per slot wins
+    ordered_slots = slots_ordered_this_turn(campaign_id(state), state.get("turn"))
     for b in decision.get("buildings", []):
         # slot_idx is specified as an int and the prompt shows it as one, but a model that
         # returns "1" would have every pick silently dropped as "illegal" — the tuple simply
@@ -2717,6 +3082,13 @@ def validate(decision, rules, state, upgrade_options, prefs=None, may_act=True,
         # the enumerated-options check below still decides, on exactly the same set.
         if isinstance(b.get("slot_idx"), str) and b["slot_idx"].strip().lstrip("-").isdigit():
             b = dict(b, slot_idx=int(b["slot_idx"]))
+        if not (isinstance(b.get("region"), str) and isinstance(b.get("building"), str)
+                and isinstance(b.get("slot_idx"), (int, float))):
+            print(f"  DROP building {b} (malformed: region/slot/building of the wrong type)")
+            if dropped is not None:
+                dropped.append({"kind": "building", "label": "a building order",
+                                 "reason": "the building order was malformed (wrong field types)"})
+            continue  # a list field is unhashable and crashed the set lookups below
         key = (b.get("region"), b.get("slot_idx"), b.get("building"))
         slot_key = (b.get("region"), b.get("slot_idx"))
         if key[0] in sieged_regions:
@@ -2727,8 +3099,18 @@ def validate(decision, rules, state, upgrade_options, prefs=None, may_act=True,
             continue
         cost = next((u["cost"] for u in upgrade_options
                      if (u["region"], u["slot_idx"], u["building"]) == key), None)
-        if slot_key in used_slots:
+        if b.get("building") not in ordered_slots.get(slot_key, {b.get("building")}):
+            # The dump reports a slot under construction as EMPTY, so an order already sent
+            # this turn does not show in the state; the commands file is the only witness.
+            print(f"  DROP building {b} (slot {slot_key} already has a building order this turn)")
+            if dropped is not None:
+                dropped.append({"kind": "building", "label": _dropped_building_label(rules, b),
+                                 "reason": "that slot already has a building order this turn"})
+        elif slot_key in used_slots:
             print(f"  DROP building {b} (slot {slot_key} already has a command this sweep)")
+            if dropped is not None:
+                dropped.append({"kind": "building", "label": _dropped_building_label(rules, b),
+                                 "reason": "another order already takes that slot"})
         elif key in legal_ups and budget - cost >= floor:
             budget -= cost
             used_slots.add(slot_key)
@@ -2739,14 +3121,10 @@ def validate(decision, rules, state, upgrade_options, prefs=None, may_act=True,
                          "building": b["building"], "cost": cost, "turns": turns,
                          "why": b.get("why", "")})
         elif key not in legal_ups:
-            # NOT captured into `dropped`, deliberately: a hallucinated tuple here already
-            # went through chat()'s own one-retry mismatch-correction before ever reaching
-            # validate() (it re-asks the model to copy an exact printed tuple), and
-            # _strip_false_completion_claims already strips any false "ordered" claim
-            # generically. Adding a second, reason-specific re-ask on top would fire a THIRD
-            # model call for the same hallucination and contradicts the one-retry contract
-            # (H2 test: exactly one retry).
             print(f"  DROP building {b} (not in the enumerated options)")
+            if dropped is not None:
+                dropped.append({"kind": "building", "label": _dropped_building_label(rules, b),
+                                 "reason": "not a legal option this turn"})
         else:
             # SAY WHICH. "illegal or breaks reserve floor" conflated a hallucinated key with
             # a legal pick he simply cannot afford — two very different problems reading
@@ -2759,9 +3137,806 @@ def validate(decision, rules, state, upgrade_options, prefs=None, may_act=True,
     return cmds
 
 
+def _action_offer(state):
+    """What the typed actions may target this turn, from the dump: one function for both the
+    prompt offer and validate_actions, so offer and permission cannot drift."""
+    regions = {r["region"]: r for r in (state.get("regions") or [])
+               if isinstance(r, dict) and isinstance(r.get("region"), str)}
+    armies = {a["cqi"]: a for a in (state.get("armies") or [])
+              if isinstance(a, dict) and isinstance(a.get("cqi"), int) and not isinstance(a.get("cqi"), bool)}
+    return regions, armies
+
+
+def _tech_offer(state):
+    """(current, techs, complete) from the dump's research key (11-29 repack, src/lua/aigen.lua
+    serialize_research). techs = {key: display name or None}, None when the dump has no list
+    (old pack or the read failed). complete = the list may be enforced: present and not capped
+    at 40. When not complete, any well-formed key goes to the chunk, as before."""
+    rs = state.get("research") if isinstance(state, dict) else None
+    if not isinstance(rs, dict):
+        return None, None, False
+    cur = rs.get("current") if isinstance(rs.get("current"), str) and rs.get("current") else None
+    av = [] if rs.get("available") == {} else rs.get("available")  # jenc: empty table -> []
+    if not isinstance(av, list):
+        return cur, None, False
+    techs = {}
+    for t in av:
+        if isinstance(t, dict) and isinstance(t.get("key"), str) and _TECH_KEY_RE.match(t["key"]):
+            nm = t.get("name")
+            techs[t["key"]] = nm if isinstance(nm, str) and nm.strip() else None
+    return cur, techs, not rs.get("truncated")
+
+
+def _army_stances(army):
+    """The stances the dump says this army can take now (stances_ok, 11-29 repack), in
+    ARMY_STANCES order; None when the key is absent (old pack or every read failed)."""
+    ok = army.get("stances_ok") if isinstance(army, dict) else None
+    ok = [] if ok == {} else ok
+    if not isinstance(ok, list):
+        return None
+    return [x for x in ARMY_STANCES if x in ok]
+
+
+def _stance_short(raw):
+    """MILITARY_FORCE_ACTIVE_STANCE_TYPE_MARCH -> "march" (an ARMY_STANCES name), else None."""
+    if not isinstance(raw, str) or not raw.upper().startswith(STANCE_PREFIX):
+        return None
+    return raw[len(STANCE_PREFIX):].lower()
+
+
+def _action_label(rules, state, c):
+    regions, armies = _action_offer(state)
+    if c["kind"] == "tax":
+        return f"{'tax exemption' if c['exempt'] else 'taxes back on'} in {_region_name(rules, c['region'])}"
+    if c["kind"] == "research":
+        return f"research {c['tech']}"
+    if c["kind"] == "cheat_gold":
+        return f"{c['amount']:,} gold added"
+    if c["kind"] == "cheat_build":
+        return f"the build in {_region_name(rules, c['region'])} slot {c['slot_idx']} finished at once"
+    if c["kind"] == "cheat_peace":
+        return f"peace with {_faction_name(state, c['faction'])}"
+    if c["kind"] == "cheat_confed":
+        return f"{_faction_name(state, c['faction'])} confederated into your faction"
+    lord = (armies.get(c["army"]) or {}).get("name_display") or f"army {c['army']}"
+    return f"{_stance_name(STANCE_PREFIX + c['stance'].upper())} stance for {lord}"
+
+
+ACTION_NAMES = {"taxes": "tax exemption", "research": "research", "stances": "army stance", "cheats": "cheats"}
+
+
+def validate_actions(decision, rules, state, prefs, dropped=None, confirmable=(), now_on=()):
+    """The typed actions in decision["actions"] -> validated commands. Hard checks only: the
+    action's capability box (pass the prefs as they were BEFORE this answer's own prefs, so a
+    model cannot switch a box on and use it in one answer), targets from _action_offer, the
+    tech key's shape, one order per target. confirm=true survives only for a tech in
+    `confirmable` (a needs_confirm note this campaign+turn), so the model cannot pre-approve.
+    Called after _intent_gate by chat(), and by the turn sweep at dial steps 4 and 5 (with no
+    confirmable research, so it never replaces one); steps 1-3 sweep nothing."""
+    acts = decision.get("actions") if isinstance(decision, dict) else None
+    if not isinstance(acts, list):
+        return []
+    perms = permissions(prefs)
+    caps = perms["allowed"]
+    regions, armies = _action_offer(state)
+    cur_tech, techs, techs_complete = _tech_offer(state)
+    cmds, seen = [], set()
+
+    def drop(label, reason):
+        print(f"  DROP action {label} ({reason})")
+        if dropped is not None:
+            dropped.append({"kind": "action", "label": label, "reason": reason})
+    for a in acts:
+        if not isinstance(a, dict) or a.get("action") not in ACTION_CAP:
+            drop("an action", "not an action Alfred has")
+            continue
+        name, kind = a["action"], ACTION_KIND[a["action"]]
+        if name in CHEAT_KIND and not caps["cheats"]:
+            drop("an action", "not an action Alfred has")  # switch off: no cheat exists, not even by name
+            continue
+        c = {"id": uuid.uuid4().hex[:12], "kind": kind, "why": str(a.get("why", ""))}
+        if name in CHEAT_KIND:
+            co = _cheat_offer(state)
+            if name == "cheat_add_gold":
+                n = a.get("amount")
+                n = int(n) if isinstance(n, str) and n.strip().isdigit() else n
+                if not (isinstance(n, int) and not isinstance(n, bool) and CHEAT_GOLD_MIN <= n <= CHEAT_GOLD_MAX):
+                    drop("a gold cheat", f"the amount must be a whole number from {CHEAT_GOLD_MIN:,} to {CHEAT_GOLD_MAX:,}")
+                    continue
+                c["amount"] = n
+                target = (kind,)
+            elif name == "cheat_finish_build":
+                k = a.get("slot_idx")
+                k = int(k) if isinstance(k, str) and k.strip().isdigit() else k
+                if isinstance(k, bool) or (a.get("region"), k) not in co["build"]:
+                    drop("a finish-build cheat", "no build in progress in that slot")
+                    continue
+                c.update(region=a["region"], slot_idx=k)
+                target = (kind, a["region"], k)
+            else:
+                ok = co["war"] if name == "cheat_force_peace" else co["confed"]
+                if a.get("faction") not in ok:
+                    drop("a peace cheat" if name == "cheat_force_peace" else "a confederation cheat",
+                         "not a faction you are at war with" if name == "cheat_force_peace"
+                         else "not a faction of your culture you have met")
+                    continue
+                c["faction"] = a["faction"]
+                target = (kind, a["faction"])
+        elif name == "set_tax_exempt":
+            if a.get("region") not in regions or not isinstance(a.get("exempt"), bool):
+                drop("a tax order", "not one of his regions, or exempt was not true/false")
+                continue
+            c.update(region=a["region"], exempt=a["exempt"])
+            target = (kind, a["region"])
+        elif name == "start_research":
+            if not (isinstance(a.get("tech"), str) and _TECH_KEY_RE.match(a["tech"])):
+                drop("a research order", "not a technology key")
+                continue
+            # the dump's complete researchable list (when present) is the offer; the current
+            # research passes so the chunk can answer "already"
+            if techs_complete and a["tech"] not in techs and a["tech"] != cur_tech:
+                drop(f"research {a['tech']}", "not a technology he can research now")
+                continue
+            c.update(tech=a["tech"], confirm=a.get("confirm") is True and a["tech"] in confirmable)
+            target = (kind,)  # one research at a time: a second would replace the first
+        else:
+            army = a.get("army")
+            if isinstance(army, str) and army.strip().isdigit():
+                army = int(army)
+            st = str(a.get("stance", "")).lower()
+            st = st[len(STANCE_PREFIX):] if st.upper().startswith(STANCE_PREFIX) else st
+            if army not in armies or isinstance(army, bool) or st not in ARMY_STANCES:
+                drop("a stance order", "not one of his armies, or not a stance")
+                continue
+            c.update(army=army, stance=st)
+            ok = _army_stances(armies[army])
+            # stances_ok (when the dump has it) is the offer; the army's current stance passes
+            # so the chunk can answer "already" (can_activate_stance on the active stance is unmeasured)
+            if ok is not None and st not in ok and st != _stance_short(armies[army].get("stance")):
+                drop(_action_label(rules, state, c), "that army cannot take that stance now")
+                continue
+            target = (kind, army)
+        label = _action_label(rules, state, c)
+        if not caps[ACTION_CAP[name]]:
+            nm = ACTION_NAMES[ACTION_CAP[name]]
+            drop(label, f"{nm} was switched off when you asked; it is on now, ask again"
+                 if ACTION_CAP[name] in now_on and perms["step"] != 1 else _off_reason(perms, ACTION_CAP[name]))
+            continue
+        if target in seen:
+            drop(label, "another order already does that this message")
+            continue
+        seen.add(target)
+        cmds.append(c)
+    return cmds
+
+
 CCO_ENV_BRIDGE = ('local env for l=1,6 do local ok,e=pcall(getfenv,l) '
                   'if ok and type(e)=="table" and type(e.find_uicomponent)=="function" '
                   'then env=e break end end')
+
+
+def _build_chunk(c, why):
+    """Lua for one building order (plan 2026-11-29 item 4). Every result starts with
+    "R <id> ok|refused|unconfirmed" so the daemon can pair it with the order and classify it on
+    a code-authored token, never on model text ("why" comes last, after a ';').
+    Refused only BEFORE the order is issued: no game context, no settlement, no slot, the slot
+    already building (same reads as the dump's slot_constructing, src/lua/aigen.lua:262-276),
+    or the issue call itself throwing. After issuing, confirmed by those constructing reads or a
+    treasury drop (f:treasury(), as the dump reads it); anything else is "unconfirmed", because
+    a build once landed while the same-chunk ConstructionItemContext read said nothing.
+    UNVERIFIED IN-GAME: whether the same-chunk reads see the new build is only provable live."""
+    i, b, tag = c["id"], c["building"], f'{c["region"]} slot {c["slot_idx"]}; {why}'
+    return (
+        f'{CCO_ENV_BRIDGE} '
+        f'if not env then return "R {i} refused no game context; BUILD {b} {tag}" end '
+        f'local sett = env.cco("CcoCampaignRoot",""):Call(\'SettlementList.FirstContext(RegionRecordKey == "{c["region"]}")\') '
+        f'if sett == nil then return "R {i} refused settlement not found; BUILD {b} {tag}" end '
+        f'local slot = sett:Call("BuildingSlotList.At({c["slot_idx"]})") '
+        f'if slot == nil then return "R {i} refused building slot not found; BUILD {b} {tag}" end '
+        'local function busy() local r = false pcall(function() '
+        'if slot:Call("IsBuildingNew") == true or slot:Call("IsUpgrading") == true then r = true return end '
+        'local t = slot:Call("ConstructionItemContext.TurnsToCompletion") '
+        'if type(t) == "number" and t > 0 then r = true end end) return r end '
+        'local function gold() local g = nil pcall(function() '
+        'local v = cm:get_faction(cm:get_local_faction_name(true)):treasury() '
+        'if type(v) == "number" then g = v end end) return g end '
+        f'if busy() then return "R {i} refused that slot is already building; BUILD {b} {tag}" end '
+        'local g0 = gold() '
+        'local oki, ierr = pcall(function() '
+        f'slot:Call(\'DatabaseRecordContext("CcoBuildingLevelRecord", "{b}").IssueCommandForBuildingBrowser(this)\') end) '
+        f'if not oki then return "R {i} refused the build order failed; BUILD {b} " .. tostring(ierr) .. " {tag}" end '
+        'local g1 = gold() '
+        'local money = " treasury " .. tostring(g0) .. " -> " .. tostring(g1) '
+        f'if busy() then return "R {i} ok BUILD {b} queued, slot constructing;" .. money .. " {tag}" end '
+        'if type(g0) == "number" and type(g1) == "number" and g1 < g0 then '
+        f'return "R {i} ok BUILD {b} queued, treasury dropped;" .. money .. " {tag}" end '
+        f'return "R {i} unconfirmed BUILD {b} sent, no construction seen;" .. money .. " {tag}"')
+
+
+def _skill_chunk(c, why):
+    """Lua for one skill order (plan 2026-11-29 item 3). Reads SkillPointsAvailable (through
+    CCO_ENV_BRIDGE, as env.cco, the dump's read at src/lua/aigen.lua:205) and has_skill BEFORE
+    add_skill. Points a number equal to 0: refused, add_skill never called. Granted when the
+    points dropped or the skill is newly held; points unreadable on a held skill (a level-up)
+    cannot be told apart, so "unconfirmed". A missing env or points read never stops the grant:
+    grants worked without it. B1b stays: native (false, false) only."""
+    i, k, q = c["id"], c["skill"], c["cqi"]
+    return (
+        f'local c = cm:get_character_by_cqi({q}) '
+        f'if not c then return "R {i} refused character not found; skill: no cqi {q}" end '
+        f'{CCO_ENV_BRIDGE} '
+        'local function pts() local v = nil if env then pcall(function() '
+        f'local x = env.cco("CcoCampaignCharacter", {q}):Call("SkillPointsAvailable") '
+        'if type(x) == "number" then v = x end end) end return v end '
+        'local function has() local h = false pcall(function() '
+        f'h = c:has_skill("{k}") == true end) return h end '
+        'local rk = "?" pcall(function() rk = tostring(c:rank()) end) '
+        'local had, p0 = has(), pts() '
+        f'if p0 == 0 then return "R {i} refused no skill points; SKILL {k} points 0, rank " .. rk .. " {why}" end '
+        f'cm:add_skill(c, "{k}", false, false) '
+        'local now, p1 = has(), pts() '
+        'local info = " points " .. tostring(p0) .. " -> " .. tostring(p1) .. ", rank " .. rk '
+        'local st '
+        'if (type(p0) == "number" and type(p1) == "number" and p1 < p0) or (not had and now) then st = "ok" '
+        'elseif had and not (type(p0) == "number" and type(p1) == "number") then st = "unconfirmed" '
+        'else st = "refused the game did not take it" end '
+        f'return "R {i} " .. st .. "; SKILL {k}" .. info .. " {why}"')
+
+
+# ---------------------------------------------------------------- typed actions (first batch)
+#
+# His word 2026-11-29 00:38 ("access to all of the api commands in game, like different clicks")
+# and 00:41 ("want all of this done"). Contracts: docs/plans/2026-11-29-action-catalogue.md
+# "Typed contracts" 1-3. Every chunk: refuse in MP or off his turn (unreadable counts as
+# refuse), pre-check with the game's own gate, return "R <id> already" when the state is
+# already as asked (rule 1: no toggles), act, read back, three-state result. Refusal codes
+# come first after "refused" so _outcome_line can word them. UNVERIFIED IN-GAME: every CCO
+# path below is READ from shipped layouts (twui), not yet run; Probe 0 (/probe) measures them.
+ARMY_STANCES = ("default", "march", "ambush", "land_raid", "set_camp", "set_camp_raiding",
+                "channeling", "tunneling")  # wh_campaign_scripted_tours.lua:11976-12011
+STANCE_PREFIX = "MILITARY_FORCE_ACTIVE_STANCE_TYPE_"
+_TECH_KEY_RE = re.compile(r"^[a-z0-9_]{3,100}$")  # goes inside a CCO expression string
+_LUA_TURN_GUARD = (
+    'local function turn_bad() local mp, mine = nil, nil '
+    'pcall(function() mp = cm:is_multiplayer() end) '
+    'pcall(function() mine = cm:is_local_players_turn(true) end) '
+    'if mp ~= false then return "mp" end '
+    'if mine ~= true then return "not_your_turn" end return nil end ')
+
+
+def _tax_chunk(c, why):
+    """set_tax_exempt: settlement CCO (the measured build path) -> FactionProvinceManagerContext
+    (twui:building_browser:9345-9367: IsTaxExempt, IsLocalPlayersTurn, ToggleTaxExempt).
+    IsTaxExempt unreadable = refuse, never a blind toggle (a toggle replayed undoes itself)."""
+    i, r, want = c["id"], c["region"], "true" if c["exempt"] else "false"
+    tag = f"TAX {r} exempt={want}; {why}"
+    return (
+        f'{CCO_ENV_BRIDGE} {_LUA_TURN_GUARD}'
+        f'if not env then return "R {i} refused no_object no game context; {tag}" end '
+        f'local tb = turn_bad() if tb then return "R {i} refused " .. tb .. "; {tag}" end '
+        'local pm = nil pcall(function() '
+        f'local sett = env.cco("CcoCampaignRoot",""):Call(\'SettlementList.FirstContext(RegionRecordKey == "{r}")\') '
+        'if sett ~= nil then pm = sett:Call("FactionProvinceManagerContext") end end) '
+        f'if pm == nil then return "R {i} refused no_province_manager; {tag}" end '
+        'local function ex() local v = nil pcall(function() v = pm:Call("IsTaxExempt") end) return v end '
+        'local mine = nil pcall(function() mine = pm:Call("IsLocalPlayersTurn") end) '
+        f'if mine == false then return "R {i} refused not_your_turn; {tag}" end '
+        'local e0 = ex() '
+        f'if type(e0) ~= "boolean" then return "R {i} refused unreadable tax state " .. tostring(e0) .. "; {tag}" end '
+        f'if e0 == {want} then return "R {i} already exempt=" .. tostring(e0) .. "; {tag}" end '
+        'local ok, err = pcall(function() pm:Call("ToggleTaxExempt") end) '
+        f'if not ok then return "R {i} refused toggle_failed " .. tostring(err) .. "; {tag}" end '
+        'local e1 = ex() '
+        f'if e1 == {want} then return "R {i} ok exempt " .. tostring(e0) .. " -> " .. tostring(e1) .. "; {tag}" end '
+        f'return "R {i} unconfirmed exempt " .. tostring(e0) .. " -> " .. tostring(e1) .. "; {tag}"')
+
+
+def _research_chunk(c, why):
+    """start_research: PlayersFaction.TechnologyList.FirstContext(RecordContext.Key == k)
+    (twui:technology_panel, shipped expression). The click binding calls StartResearching even
+    when CanResearch is false, so the chunk gates on CanResearch itself. Replacing a current
+    research needs confirm (the order's confirm flag, set only after his yes)."""
+    i, k, conf = c["id"], c["tech"], "true" if c.get("confirm") else "false"
+    tag = f"RESEARCH {k}; {why}"
+    cur = "PlayersFaction.TechnologyManagerContext.CurrentResearchingTechnologyContext.RecordContext.Key"
+    return (
+        f'{CCO_ENV_BRIDGE} {_LUA_TURN_GUARD}'
+        f'if not env then return "R {i} refused no_object no game context; {tag}" end '
+        f'local tb = turn_bad() if tb then return "R {i} refused " .. tb .. "; {tag}" end '
+        'local root, t = nil, nil pcall(function() root = env.cco("CcoCampaignRoot","") '
+        f't = root:Call(\'PlayersFaction.TechnologyList.FirstContext(RecordContext.Key == "{k}")\') end) '
+        f'if t == nil then return "R {i} refused no_object no such technology; {tag}" end '
+        'local function rd(q) local v = nil pcall(function() v = t:Call(q) end) return v end '
+        'local function current() local v = nil pcall(function() '
+        f'v = root:Call("{cur}") end) if v == "" then v = nil end return v end '
+        f'if rd("IsResearched") == true then return "R {i} refused researched; {tag}" end '
+        f'if rd("IsResearching") == true or current() == "{k}" then return "R {i} already researching; {tag}" end '
+        f'if rd("CanResearch") ~= true then return "R {i} refused cannot_research; {tag}" end '
+        'local c0 = current() '
+        f'if type(c0) == "string" and not {conf} then return "R {i} refused needs_confirm current=" .. c0 .. "; {tag}" end '
+        'local ok, err = pcall(function() t:Call("StartResearching") end) '
+        f'if not ok then return "R {i} refused start_failed " .. tostring(err) .. "; {tag}" end '
+        'local c1 = current() '
+        f'if c1 == "{k}" or rd("IsResearching") == true then return "R {i} ok researching, was " .. tostring(c0) .. "; {tag}" end '
+        f'return "R {i} unconfirmed current " .. tostring(c0) .. " -> " .. tostring(c1) .. "; {tag}"')
+
+
+def _stance_chunk(c, why):
+    """set_army_stance: script reads (active_stance, can_activate_stance: the dump's own reads
+    and the doc mirror), then the click route: Select(false) on the general's character CCO
+    (wh3_prologue_kislev_expedition_advice.lua:626), read the selection back (fail closed:
+    a click with the wrong army selected would change HIS other army), find
+    hud_campaign > BL_parent > land_stance_button_stack > button_<STANCE> (tours:11976-12011),
+    check visible and not inactive, SimulateLClick, read active_stance back. Moves his selection."""
+    i, q, s = c["id"], c["army"], STANCE_PREFIX + c["stance"].upper()
+    tag = f"STANCE {s} army {q}, selection moved; {why}"
+    return (
+        f'{CCO_ENV_BRIDGE} {_LUA_TURN_GUARD}'
+        f'if not env then return "R {i} refused no_object no game context; {tag}" end '
+        f'local tb = turn_bad() if tb then return "R {i} refused " .. tb .. "; {tag}" end '
+        'local force = nil pcall(function() '
+        f'local ch = cm:get_character_by_cqi({q}) '
+        'if ch and ch:has_military_force() then force = ch:military_force() end end) '
+        f'if force == nil then return "R {i} refused no_object no army; {tag}" end '
+        'local function st() local v = nil pcall(function() v = force:active_stance() end) return v end '
+        'local s0 = st() '
+        f'if s0 == "{s}" then return "R {i} already " .. tostring(s0) .. "; {tag}" end '
+        f'local can = nil pcall(function() can = force:can_activate_stance("{s}") end) '
+        f'if can ~= true then return "R {i} refused cannot_activate " .. tostring(can) .. "; {tag}" end '
+        'local cmn = env.common or common '
+        f'local oks = pcall(function() cmn.call_context_command("CcoCampaignCharacter", {q}, "Select(false)") end) '
+        f'if not oks then return "R {i} refused select_failed; {tag}" end '
+        'local sel = nil pcall(function() sel = env.cco("CcoCampaignRoot",""):Call("SelectedCharacter.CQI") end) '
+        'if sel == nil then pcall(function() sel = cm:get_campaign_ui_manager():get_char_selected_cqi() end) end '
+        f'if tonumber(sel) ~= {q} then return "R {i} refused selection_unconfirmed selected=" .. tostring(sel) .. "; {tag}" end '
+        'local btn = nil pcall(function() '
+        f'btn = env.find_uicomponent(env.core:get_ui_root(), "hud_campaign", "BL_parent", "land_stance_button_stack", "button_{s}") end) '
+        f'if not btn then return "R {i} refused button_missing; {tag}" end '
+        'local vis, cs = nil, nil pcall(function() vis = btn:Visible() cs = btn:CurrentState() end) '
+        f'if vis ~= true or (type(cs) == "string" and cs:find("inactive")) then return "R {i} refused button_inactive " .. tostring(cs) .. "; {tag}" end '
+        'local okc, err = pcall(function() btn:SimulateLClick() end) '
+        f'if not okc then return "R {i} refused click_failed " .. tostring(err) .. "; {tag}" end '
+        'local s1 = st() '
+        f'if s1 == "{s}" then return "R {i} ok " .. tostring(s0) .. " -> " .. tostring(s1) .. "; {tag}" end '
+        f'return "R {i} unconfirmed " .. tostring(s0) .. " -> " .. tostring(s1) .. "; {tag}"')
+
+
+# ---------------------------------------------------------------- cheats (behind his Cheats switch)
+#
+# His word 2026-11-30 15:07 "Cheats switch, off": the game's script shortcuts only behind a separate
+# switch, off by default, each confirmed in chat before it runs. Every cheat is HELD for his yes in
+# chat() at every dial step, never in the turn sweep (sweep_prefs forces cheats off), and nothing of
+# them exists in the prompt, the schema or validate_actions while the switch is off. Each signature
+# below is READ from a shipped CA call site (cited); none is run in game yet.
+CHEAT_GOLD_MIN, CHEAT_GOLD_MAX = 100, 50000
+_FACTION_KEY_RE = re.compile(r"^[a-z0-9_]{3,100}$")  # goes inside a Lua string
+
+
+def _culture_code(key):
+    """"wh2_main_hef_eataine" -> "hef". The dump carries no culture for other factions, so the
+    offer list filters on the key's culture token; the chunk checks :culture() in the game."""
+    parts = key.split("_") if isinstance(key, str) else []
+    return parts[2] if len(parts) > 2 else None
+
+
+def _cheat_offer(state):
+    """What each cheat may target now, from the dump: one function for the prompt, the schema
+    enums and validate_actions. build: [(region, slot_idx)] with a construction in progress;
+    war: factions he is at war with; confed: met factions of his culture (not allies at war)."""
+    build = []
+    for r in (state.get("regions") or []):
+        if isinstance(r, dict) and isinstance(r.get("region"), str) and _TECH_KEY_RE.match(r["region"]):
+            for sl in r.get("slots") or []:
+                if isinstance(sl, dict) and sl.get("constructing") and isinstance(sl.get("idx"), int):
+                    build.append((r["region"], sl["idx"]))
+    dip = state.get("diplomacy") if isinstance(state.get("diplomacy"), dict) else {}
+    lst = lambda k: [x for x in (dip.get(k) if isinstance(dip.get(k), list) else [])
+                     if isinstance(x, str) and _FACTION_KEY_RE.match(x)]
+    war = lst("at_war_with")
+    mine = _culture_code(state.get("culture")) or _culture_code(state.get("faction"))
+    confed = [k for k in lst("met") if k != state.get("faction") and mine and _culture_code(k) == mine]
+    return {"build": build, "war": war, "confed": confed}
+
+
+def _cheat_gold_chunk(c, why):
+    """cheat_add_gold: cm:treasury_mod(faction_key, amount), as shipped at
+    wh3_campaign_daemon_cults.lua:104 (`cm:treasury_mod(faction_key, 5000)`). Read back through
+    faction:treasury() (the dump's read)."""
+    i, n = c["id"], int(c["amount"])
+    tag = f"CHEAT gold {n}; {why}"
+    return (
+        f'{_LUA_TURN_GUARD}'
+        f'local tb = turn_bad() if tb then return "R {i} refused " .. tb .. "; {tag}" end '
+        'local fk = nil pcall(function() fk = cm:get_local_faction_name(true) end) '
+        f'if type(fk) ~= "string" then return "R {i} refused no_object no faction; {tag}" end '
+        'local function gold() local g = nil pcall(function() local v = cm:get_faction(fk):treasury() '
+        'if type(v) == "number" then g = v end end) return g end '
+        'local g0 = gold() '
+        f'local ok, err = pcall(function() cm:treasury_mod(fk, {n}) end) '
+        f'if not ok then return "R {i} refused cheat_failed " .. tostring(err) .. "; {tag}" end '
+        'local g1 = gold() '
+        'local money = " treasury " .. tostring(g0) .. " -> " .. tostring(g1) '
+        f'if type(g0) == "number" and type(g1) == "number" and g1 > g0 then return "R {i} ok" .. money .. "; {tag}" end '
+        f'return "R {i} unconfirmed" .. money .. "; {tag}"')
+
+
+def _cheat_build_chunk(c, why):
+    """cheat_finish_build: the key of the building under construction from the slot CCO
+    (ConstructionItemContext.BuildingLevelRecordContext, ca-idioms.md:55-57; `.Key` on a record
+    context as at lib_campaign_manager.lua:5002), then cm:region_slot_instantly_upgrade_building(slot,
+    key), as shipped at wh2_campaign_custom_starts.lua:629 (slot from slot_list():item_at as at
+    wh3_dlc24_mother_ostankya.lua:918). Key unreadable = refuse (never a guessed building). Read
+    back: the slot's building():name() equals the key. UNVERIFIED IN GAME: what happens to the
+    queued construction item after an instant upgrade."""
+    i, r, k = c["id"], c["region"], int(c["slot_idx"])
+    tag = f"CHEAT finish build {r} slot {k}; {why}"
+    return (
+        f'{CCO_ENV_BRIDGE} {_LUA_TURN_GUARD}'
+        f'if not env then return "R {i} refused no_object no game context; {tag}" end '
+        f'local tb = turn_bad() if tb then return "R {i} refused " .. tb .. "; {tag}" end '
+        'local key = nil pcall(function() '
+        f'local sett = env.cco("CcoCampaignRoot",""):Call(\'SettlementList.FirstContext(RegionRecordKey == "{r}")\') '
+        f'key = sett:Call("BuildingSlotList.At({k})"):Call("ConstructionItemContext.BuildingLevelRecordContext.Key") end) '
+        f'if type(key) ~= "string" or key == "" then return "R {i} refused not_constructing " .. tostring(key) .. "; {tag}" end '
+        f'local function slot() return cm:get_region("{r}"):settlement():slot_list():item_at({k}) end '
+        'local s = nil pcall(function() s = slot() end) '
+        f'if s == nil then return "R {i} refused no_object no slot; {tag}" end '
+        'local ok, err = pcall(function() cm:region_slot_instantly_upgrade_building(s, key) end) '
+        f'if not ok then return "R {i} refused cheat_failed " .. tostring(err) .. "; {tag}" end '
+        'local now = nil pcall(function() local s1 = slot() if s1:has_building() then now = s1:building():name() end end) '
+        f'if now == key then return "R {i} ok " .. key .. " built; {tag}" end '
+        f'return "R {i} unconfirmed wanted " .. key .. ", slot has " .. tostring(now) .. "; {tag}"')
+
+
+def _cheat_peace_chunk(c, why):
+    """cheat_force_peace: cm:force_make_peace(faction_key, target_key), as shipped at
+    wh2_campaign_custom_starts.lua:998 (and wh2_campaign_confederation_missions.lua:336). Pre-check
+    and read back: faction:at_war_with(other) (lib_campaign_manager.lua:8336)."""
+    i, t = c["id"], c["faction"]
+    tag = f"CHEAT peace {t}; {why}"
+    return (
+        f'{_LUA_TURN_GUARD}'
+        f'local tb = turn_bad() if tb then return "R {i} refused " .. tb .. "; {tag}" end '
+        'local fk, me, other = nil, nil, nil pcall(function() fk = cm:get_local_faction_name(true) '
+        f'me = cm:get_faction(fk) other = cm:get_faction("{t}") end) '
+        f'if not me or not other or other:is_null_interface() then return "R {i} refused no_object; {tag}" end '
+        'local function war() local w = nil pcall(function() w = me:at_war_with(other) end) return w end '
+        'local w0 = war() '
+        f'if w0 == false then return "R {i} already not at war; {tag}" end '
+        f'if w0 ~= true then return "R {i} refused unreadable war state " .. tostring(w0) .. "; {tag}" end '
+        f'local ok, err = pcall(function() cm:force_make_peace(fk, "{t}") end) '
+        f'if not ok then return "R {i} refused cheat_failed " .. tostring(err) .. "; {tag}" end '
+        f'if war() == false then return "R {i} ok at peace; {tag}" end '
+        f'return "R {i} unconfirmed still at war after the call; {tag}"')
+
+
+def _cheat_confed_chunk(c, why):
+    """cheat_confederate: cm:force_confederation(absorber_key, absorbed_key), absorber first, as
+    shipped at wh2_campaign_confederation_missions.lua:323 and wh3_campaign_subjugation.lua:199.
+    Pre-check: same culture (faction:culture() compared as at wh3_campaign_harmony.lua:13) and not
+    dead (:is_dead(), wh2_campaign_confederation_missions.lua:335). Read back: the target is dead."""
+    i, t = c["id"], c["faction"]
+    tag = f"CHEAT confederate {t}; {why}"
+    return (
+        f'{_LUA_TURN_GUARD}'
+        f'local tb = turn_bad() if tb then return "R {i} refused " .. tb .. "; {tag}" end '
+        'local fk, me, other = nil, nil, nil pcall(function() fk = cm:get_local_faction_name(true) '
+        f'me = cm:get_faction(fk) other = cm:get_faction("{t}") end) '
+        f'if not me or not other or other:is_null_interface() then return "R {i} refused no_object; {tag}" end '
+        'local function dead() local d = nil pcall(function() d = cm:get_faction("' + t + '"):is_dead() end) return d end '
+        f'if dead() ~= false then return "R {i} refused gone; {tag}" end '
+        'local same = nil pcall(function() same = other:culture() == me:culture() end) '
+        f'if same ~= true then return "R {i} refused other_culture; {tag}" end '
+        f'local ok, err = pcall(function() cm:force_confederation(fk, "{t}") end) '
+        f'if not ok then return "R {i} refused cheat_failed " .. tostring(err) .. "; {tag}" end '
+        f'if dead() == true then return "R {i} ok confederated; {tag}" end '
+        f'return "R {i} unconfirmed the faction is still there; {tag}"')
+
+
+CHEAT_KIND = {"cheat_add_gold": "cheat_gold", "cheat_finish_build": "cheat_build",
+              "cheat_force_peace": "cheat_peace", "cheat_confederate": "cheat_confed"}
+CHEAT_KINDS = set(CHEAT_KIND.values())
+
+
+def cheat_lines(rules, state):
+    """The short CHEATS block, only ever called with the switch on."""
+    off = _cheat_offer(state)
+    out = ["", "CHEATS (his Cheats switch is on; use one only when he asks for that cheat; each is held until he replies yes in this chat, so tell him 'it waits for your yes'):",
+           f'- cheat_add_gold {{"amount": {CHEAT_GOLD_MIN}..{CHEAT_GOLD_MAX}}}']
+    if off["build"]:
+        out.append('- cheat_finish_build {"region": key, "slot_idx": n} (finishes a build in progress now): '
+                   + "; ".join(f"{_region_name(rules, r)} slot {k} = {r}, {k}" for r, k in off["build"]))
+    if off["war"]:
+        out.append('- cheat_force_peace {"faction": key}: '
+                   + "; ".join(f"{_faction_name(state, k)} = {k}" for k in off["war"]))
+    if off["confed"]:
+        out.append('- cheat_confederate {"faction": key}: '
+                   + "; ".join(f"{_faction_name(state, k)} = {k}" for k in off["confed"]))
+    return out
+
+
+PROBE_CMD = "/probe"
+
+
+def _probe_chunk(c):
+    """Probe 0 (catalogue "What the in-game probes must prove first"): READ-ONLY. Every read is
+    its own pcall and logs one line "PROBE <id> <name> ok|err <value>" (the chunk's return value
+    is logged by the mod as "exec result: R <id> ok probe ..." followed by these lines). No
+    Toggle, StartResearching, selection or click; a test pins that. c: id, regions (keys), army
+    (a general's cqi or None), slots {region: n}."""
+    i = c["id"]
+    regions = [r for r in c.get("regions") or [] if re.fullmatch(r"[A-Za-z0-9_]+", r)][:12]
+    army = c.get("army") if isinstance(c.get("army"), int) else None
+    cur = "PlayersFaction.TechnologyManagerContext.CurrentResearchingTechnologyContext"
+    L = [CCO_ENV_BRIDGE,
+         'local L, n = {}, 0',
+         'local function put(name, f) local ok, v = pcall(f) n = n + 1 '
+         f'local s = (string.gsub(tostring(v), "[\\r\\n]", " ")) L[#L + 1] = "PROBE {i} " .. name .. " " .. (ok and "ok " or "err ") .. s end',
+         'local root = nil pcall(function() root = env.cco("CcoCampaignRoot", "") end)',
+         'local function cc(q) return function() return root:Call(q) end end',
+         'put("env", function() return env ~= nil end)',
+         'put("multiplayer", function() return cm:is_multiplayer() end)',
+         'put("local_turn", function() return cm:is_local_players_turn(true) end)',
+         'put("players_faction", cc("PlayersFaction.FactionRecordContext.Key"))',
+         'put("tech_list_size", cc("PlayersFaction.TechnologyList.Size"))',
+         f'put("tech_current", cc("{cur}.RecordContext.Key"))',
+         f'put("tech_current_valid", cc("IsContextValid({cur})"))',
+         f'put("tech_current_duration", cc("{cur}.Duration"))',
+         'put("research_queue_idle", function() return cm:get_faction(cm:get_local_faction_name(true)):research_queue_idle() end)',
+         # scan: counts, and the first 25 researchable keys (the enum start_research lacks)
+         'put("tech_scan", function() local size = root:Call("PlayersFaction.TechnologyList.Size") '
+         'local can, done, queued, shown = 0, 0, 0, 0 '
+         'for k = 0, math.min(tonumber(size) or 0, 400) - 1 do '
+         'local t = root:Call("PlayersFaction.TechnologyList.At(" .. k .. ")") '
+         'if t ~= nil then local key = t:Call("RecordContext.Key") '
+         'if t:Call("IsResearched") == true then done = done + 1 end '
+         'if t:Call("IsQueued") == true then queued = queued + 1 end '
+         'if t:Call("CanResearch") == true then can = can + 1 '
+         f'if shown < 25 then shown = shown + 1 L[#L + 1] = "PROBE {i} tech_can ok " .. tostring(key) end end end end '
+         'return "researched=" .. done .. " can=" .. can .. " queued=" .. queued end)',
+         'put("selected_cqi_cco", cc("SelectedCharacter.CQI"))',
+         'put("selected_cqi_uim", function() return cm:get_campaign_ui_manager():get_char_selected_cqi() end)',
+         'put("stance_stack", function() local b = env.find_uicomponent(env.core:get_ui_root(), '
+         '"hud_campaign", "BL_parent", "land_stance_button_stack") return b ~= nil and tostring(b:Visible()) or "missing" end)',
+         'put("initiative_sets", function() local sz = root:Call("PlayersFaction.InitiativeSetList.Size") local out = {} '
+         'for k = 0, math.min(tonumber(sz) or 0, 8) - 1 do '
+         'out[#out + 1] = tostring(root:Call("PlayersFaction.InitiativeSetList.At(" .. k .. ").InitiativeSetContext.Name")) end '
+         'return tostring(sz) .. " " .. table.concat(out, " | ") end)']
+    for r in regions:
+        sett = f'SettlementList.FirstContext(RegionRecordKey == \\"{r}\\")'
+        L.append(f'put("tax_exempt {r}", cc("{sett}.FactionProvinceManagerContext.IsTaxExempt"))')
+        L.append(f'put("tax_turn {r}", cc("{sett}.FactionProvinceManagerContext.IsLocalPlayersTurn"))')
+    for r in regions[:3]:
+        sett = f'SettlementList.FirstContext(RegionRecordKey == \\"{r}\\")'
+        for k in range(min(int((c.get("slots") or {}).get(r) or 0), 10)):
+            for q in ("IsRepairing", "CanRepair", "RepairCost", "BuildingContext.IsDamaged"):
+                L.append(f'put("slot {r}#{k} {q}", cc("{sett}.BuildingSlotList.At({k}).{q}"))')
+            L.append(f'put("slot {r}#{k} percent_health", function() local s = cm:get_region("{r}"):settlement():slot_list():item_at({k}) '
+                     'if not s:has_building() then return "empty" end return s:building():percent_health() end)')
+    if army is not None:
+        L.append(f'local force = nil pcall(function() force = cm:get_character_by_cqi({army}):military_force() end)')
+        L.append('put("army_active_stance", function() return force:active_stance() end)')
+        L.append('put("army_recruitment_item_count", function() return force:recruitment_item_count() end)')
+        for s in ARMY_STANCES:
+            st = STANCE_PREFIX + s.upper()
+            L.append(f'put("can_activate_stance {s}", function() return force:can_activate_stance("{st}") end)')
+    L.append(f'return "R {i} ok probe reads=" .. n .. "\\n" .. table.concat(L, "\\n")')
+    return "\n".join(L)
+
+
+def probe_order(state):
+    """The /probe command as a probe cmd dict, from the dump (no model call)."""
+    regions = [r.get("region") for r in (state.get("regions") or []) if isinstance(r, dict)
+               and isinstance(r.get("region"), str)]
+    armies = [a.get("cqi") for a in (state.get("armies") or []) if isinstance(a, dict)
+              and isinstance(a.get("cqi"), int)]
+    slots = {r.get("region"): len(r.get("slots") or []) for r in (state.get("regions") or [])
+             if isinstance(r, dict)}
+    return {"id": uuid.uuid4().hex[:12], "kind": "probe", "regions": regions,
+            "army": armies[0] if armies else None, "slots": slots, "why": "probe 0"}
+
+
+# Panel probes (his words 16:22 "Treaty screen clicks", 16:28 "yea id prefer if it was clicks"):
+# READ-ONLY walks of one open panel's UI tree, so the click sequences can be built from measured
+# component names. Panel roots and open checks are READ from shipped code:
+# diplo: diplomacy_dropdown, open via is_panel_open("diplomacy_dropdown") (lib_campaign_manager.lua:15699),
+#   faction list rows at faction_panel > sortable_list_factions > list_clip > list_box (lib_campaign_ui.lua:4158),
+#   status panels faction_left/right_status_panel (lib_campaign_ui.lua:4263, 4295).
+# skills: character_details_panel (lib_campaign_ui.lua:3448), skill tree skills_subpanel (lib_campaign_ui.lua:3910,
+#   wh_campaign_scripted_tours.lua:1072), character_context_parent (lib_campaign_ui.lua:3356).
+# Node reads: Id, Visible(true), CurrentState, IsInteractive (lib_common.lua:571-578), IsDisabled
+# (wh3_prologue_kislev_expedition_interventions.lua:5964), GetStateText (lib_help_pages.lua:2640),
+# ChildCount/Find via UIComponent (wh3_battle_prologue_values.lua:86-88), GetContextObjectId
+# (wh3_battle_prologue_values.lua:91; the campaign type names tried here are UNMEASURED, that is
+# what the probe is for).
+UI_PROBES = {
+    "diplo": {"panel": "diplomacy_dropdown", "why": "diplomacy probe",
+              # an overview of the whole screen, then the parts the treaty clicks live in, each
+              # with its own budget so the faction list cannot use it all up
+              "walks": ((("diplomacy_dropdown",), 3, 120),
+                        (("diplomacy_dropdown", "offers_panel"), 8, 250),           # lib_campaign_ui.lua:10095
+                        (("diplomacy_dropdown", "faction_panel_bottom"), 6, 80),    # lib_campaign_ui.lua:10065
+                        (("diplomacy_dropdown", "faction_left_status_panel"), 5, 60),
+                        (("diplomacy_dropdown", "faction_right_status_panel"), 5, 60)),
+              "rows": ("diplomacy_dropdown", "faction_panel", "sortable_list_factions", "list_clip", "list_box"),
+              "ctx": ("CcoCampaignFaction",),
+              "who": (("left_faction", ("diplomacy_dropdown", "faction_left_status_panel"), "CcoCampaignFaction"),
+                      ("right_faction", ("diplomacy_dropdown", "faction_right_status_panel"), "CcoCampaignFaction"))},
+    "skills": {"panel": "character_details_panel", "why": "skills probe",
+               "walks": ((("character_details_panel",), 1, 40),
+                         (("character_details_panel", "skills_subpanel"), 9, 300)),
+               "rows": None,
+               "ctx": ("CcoCampaignCharacter", "CcoCharacterSkill", "CcoCampaignCharacterSkill"),
+               "who": (("character", ("character_details_panel", "character_context_parent"), "CcoCampaignCharacter"),)},
+}
+UI_PROBE_TEXT_MAX = 40
+UI_PROBE_KIDS_MAX = 40
+
+
+def _ui_probe_chunk(c):
+    """Lua for a panel probe. Every read is pcall-fenced; output is bounded (walk depth and node
+    caps per UI_PROBES, children per node, text length). One line when the panel is not open.
+    Lines: "PROBE <id> <tag>_ui ok <path>|vis=..|state=..|inter=..|dis=..|kids=..|ctx=..|text=.."
+    (path joined by ">" so the report's " ok " split cannot land inside it)."""
+    i, tag = c["id"], c["panel_kind"]
+    cfg = UI_PROBES[tag]
+    lua_path = lambda p: ", ".join(f'"{x}"' for x in p)
+    ctx = ", ".join(f'"{x}"' for x in cfg["ctx"])
+    L = [CCO_ENV_BRIDGE,
+         'local L, n = {}, 0',
+         'local function clean(v) local s = (string.gsub(tostring(v), "[\\r\\n|]", " ")) '
+         f'if #s > {UI_PROBE_TEXT_MAX} then s = string.sub(s, 1, {UI_PROBE_TEXT_MAX}) .. "..." end return s end',
+         'local function put(name, f) local ok, v = pcall(f) n = n + 1 '
+         f'L[#L + 1] = "PROBE {i} " .. name .. " " .. (ok and "ok " or "err ") .. clean(v) end',
+         'local UIC = (env and env.UIComponent) or UIComponent',
+         'local function find(...) local a = {...} local u = nil pcall(function() '
+         'u = env.find_uicomponent(env.core:get_ui_root(), (unpack or table.unpack)(a)) end) return u end',
+         'local open = nil pcall(function() open = cm:get_campaign_ui_manager():is_panel_open("' + cfg["panel"] + '") end)',
+         # open = the panel manager says so OR the root is found and visible (CA reads it both ways,
+         # lib_campaign_manager.lua:15699 and lib_campaign_ui.lua:4219); both reads go in the closed line
+         f'local pr = find({lua_path((cfg["panel"],))}) local vis = nil '
+         'if pr then pcall(function() vis = pr:Visible(true) end) end',
+         f'if not env or not pr or (open ~= true and vis ~= true) then '
+         f'return "R {i} ok probe {tag} reads=1\\nPROBE {i} {tag}_panel ok closed open=" .. tostring(open) '
+         '.. " found=" .. tostring(pr ~= nil) .. " visible=" .. tostring(vis) end',
+         f'local CTX = {{{ctx}}}',
+         'local function node(u, path, d, maxd, cap, cnt) '
+         'if cnt[1] >= cap then if not cnt[2] then cnt[2] = true '
+         f'L[#L + 1] = "PROBE {i} {tag}_truncated ok " .. tostring(cnt[3]) .. " cap=" .. cap end return end cnt[1] = cnt[1] + 1 '
+         'local id = "?" pcall(function() id = u:Id() end) '
+         'local p = path == "" and tostring(id) or (path .. ">" .. tostring(id)) '
+         'local function rd(f) local ok, v = pcall(f, u) if ok then return v end return "err" end '
+         'local kids = rd(function(x) return x:ChildCount() end) '
+         'local cx = {} for _, t in ipairs(CTX) do local ok, v = pcall(function() return u:GetContextObjectId(t) end) '
+         'if ok and v ~= nil and v ~= "" then cx[#cx + 1] = t .. "=" .. tostring(v) end end '
+         'local s = p .. "|vis=" .. tostring(rd(function(x) return x:Visible(true) end)) '
+         '.. "|state=" .. tostring(rd(function(x) return x:CurrentState() end)) '
+         '.. "|inter=" .. tostring(rd(function(x) return x:IsInteractive() end)) '
+         '.. "|dis=" .. tostring(rd(function(x) return x:IsDisabled() end)) '
+         '.. "|kids=" .. tostring(kids) .. "|ctx=" .. table.concat(cx, ",") '
+         '.. "|text=" .. clean(rd(function(x) return x:GetStateText() end)) '
+         f'L[#L + 1] = "PROBE {i} {tag}_ui ok " .. (string.gsub(s, "[\\r\\n]", " ")) n = n + 1 '
+         'if d < maxd and type(kids) == "number" then '
+         f'for k = 0, math.min(kids, {UI_PROBE_KIDS_MAX}) - 1 do local ch = nil '
+         'pcall(function() ch = UIC(u:Find(k)) end) if ch then node(ch, p, d + 1, maxd, cap, cnt) end end end end']
+    for path, depth, cap in cfg["walks"]:
+        L.append(f'do local u = find({lua_path(path)}) if u then node(u, "", 0, {depth}, {cap}, {{0, false, "{">".join(path)}"}}) '
+                 f'else L[#L + 1] = "PROBE {i} {tag}_missing ok {">".join(path)}" end end')
+    if cfg["rows"]:
+        L.append(f'do local lb = find({lua_path(cfg["rows"])}) local seen = 0 '
+                 f'put("{tag}_rows", function() return lb and lb:ChildCount() or "missing" end) '
+                 'if lb then for k = 0, math.min(lb:ChildCount(), 80) - 1 do local r = nil pcall(function() r = UIC(lb:Find(k)) end) '
+                 'if r then local st = "" pcall(function() st = tostring(r:CurrentState()) end) '
+                 'if string.find(string.lower(st), "^selected") then seen = seen + 1 '
+                 f'put("{tag}_chosen_row", function() return r:Id() .. " state=" .. st .. " text=" .. clean(r:GetStateText()) end) '
+                 'end end end end end')
+    for name, path, ctype in cfg["who"]:
+        L.append(f'put("{tag}_{name}", function() return find({lua_path(path)}):GetContextObjectId("{ctype}") end)')
+    if tag == "skills":
+        L.append(f'put("skills_char_cqi_uim", function() return cm:get_campaign_ui_manager():get_char_selected_cqi() end)')
+    L.append(f'return "R {i} ok probe {tag} reads=" .. n .. "\\n" .. table.concat(L, "\\n")')
+    return "\n".join(L)
+
+
+def ui_probe_order(kind):
+    return {"id": uuid.uuid4().hex[:12], "kind": "probe_ui", "panel_kind": kind, "why": UI_PROBES[kind]["why"]}
+
+
+_PROBE_LINE_RE = re.compile(r"^PROBE (\w+) (.+?) (ok|err) ?(.*)$")
+
+
+def _panel_kind(rows):
+    """Which probe a run is: "diplo", "skills" or None (Probe 0), from its read names."""
+    for name, _s, _v in rows:
+        for k in UI_PROBES:
+            if name.startswith(k + "_"):
+                return k
+    return None
+
+
+def _panel_report(kind, pid, rows):
+    """A panel probe run as an indented tree plus the chosen faction / character lines."""
+    title = {"diplo": "Diplomacy screen", "skills": "Skills panel"}[kind]
+    if any(n == f"{kind}_panel" for n, _s, _v in rows):
+        cmd = f"/probe {kind}"
+        return [f"\n## {title} (run {pid})",
+                f"- not open when the probe ran; open it and type {cmd} again."]
+    out = [f"\n## {title} (run {pid}, {len(rows)} lines). Each component: path, then "
+           "visible, state, interactive, disabled, children, context ids, text."]
+    tree = [(v, s) for n, s, v in rows if n == f"{kind}_ui"]
+    for v, s in tree:
+        path, _, rest = v.partition("|")
+        parts = path.split(">")
+        out.append("  " * (len(parts) - 1) + f"- {parts[-1]}  " + rest.replace("|", "  ")
+                   + ("" if s == "ok" else "  ERR"))
+    other = [(n, s, v) for n, s, v in rows if n != f"{kind}_ui"]
+    if other:
+        out.append(f"\n### {title}: who is chosen, and other reads")
+        out += [f"- {n}: {'MEASURED' if s == 'ok' else 'ERR'} {v}".rstrip() for n, s, v in other]
+    return out
+
+
+def probe_report(log_text):
+    """The last probe run of each kind in the mod log (Probe 0, /probe diplo, /probe skills), as
+    docs-ready text: one line per read, grouped, each marked MEASURED (the read returned) or ERR
+    (it threw, with the error); panel probes print their component tree indented."""
+    runs = {}
+    order = []
+    for line in (log_text or "").splitlines():
+        m = _PROBE_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        pid, name, status, value = m.groups()
+        if pid not in runs:
+            runs[pid] = []
+            order.append(pid)
+        runs[pid].append((name, status, value))
+    if not order:
+        return ("No probe results in the log. Type /probe (or /probe diplo with the diplomacy screen "
+                "open, or /probe skills with a character's skills open) in Alfred's chat during a "
+                "campaign, then run this again.")
+    last = {}
+    for pid in order:
+        last[_panel_kind(runs[pid])] = pid
+    out = []
+    if None in last:
+        out += _probe0_report(last[None], runs[last[None]])
+    for kind in UI_PROBES:
+        if kind in last:
+            out += _panel_report(kind, last[kind], runs[last[kind]])
+    return "\n".join(out).lstrip("\n")
+
+
+def _probe0_report(pid, rows):
+    heads = (("Turn and context", ("env", "multiplayer", "local_turn", "players_faction",
+                                   "selected_cqi", "stance_stack", "initiative_sets")),
+             ("Technology", ("tech_", "research_queue")),
+             ("Tax exemption", ("tax_",)), ("Slots and repair", ("slot ",)),
+             ("Army", ("army_", "can_activate_stance")))
+    out = [f"Probe 0 results (run {pid}, {len(rows)} reads). MEASURED = the read returned in game; "
+           "ERR = it threw."]
+    used = set()
+    for title, prefixes in heads:
+        sel = [r for r in rows if r[0].startswith(prefixes) and r[0] not in used]
+        if not sel:
+            continue
+        out.append(f"\n## {title}")
+        for name, status, value in sel:
+            used.add(name)
+            out.append(f"- {name}: {'MEASURED' if status == 'ok' else 'ERR'} {value}".rstrip())
+    rest = [r for r in rows if r[0] not in used]
+    if rest:
+        out.append("\n## Other")
+        out += [f"- {n}: {'MEASURED' if s == 'ok' else 'ERR'} {v}".rstrip() for n, s, v in rest]
+    return out
+
+
+ACTION_CHUNKS = {"tax": _tax_chunk, "research": _research_chunk, "stance": _stance_chunk,
+                 "cheat_gold": _cheat_gold_chunk, "cheat_build": _cheat_build_chunk,
+                 "cheat_peace": _cheat_peace_chunk, "cheat_confed": _cheat_confed_chunk}
+ACTION_CAP = {"set_tax_exempt": "taxes", "start_research": "research", "set_army_stance": "stances",
+              **dict.fromkeys(CHEAT_KIND, "cheats")}
+ACTION_KIND = {"set_tax_exempt": "tax", "start_research": "research", "set_army_stance": "stance", **CHEAT_KIND}
 
 
 def skill_cmds_as_exec(cmds):
@@ -2781,19 +3956,19 @@ def skill_cmds_as_exec(cmds):
             # owner-witnessed grant (2026-08-31 19:31:27, Tyrion's Combined Elites) came
             # from the native (false, false) form. A refusal here is the game correctly
             # saying no, and is reported rather than overridden.
-            code = (f'local c = cm:get_character_by_cqi({c["cqi"]}) '
-                    f'if not c then return "skill: no cqi {c["cqi"]}" end '
-                    f'cm:add_skill(c, "{c["skill"]}", false, false) '
-                    f'local ok = c:has_skill("{c["skill"]}") '
-                    f'return "SKILL {c["skill"]}: granted=" .. tostring(ok) .. " ({why})"')
+            code = _skill_chunk(c, why)
         elif c["kind"] == "building":
-            code = (f'{CCO_ENV_BRIDGE} if not env then return "build: no env" end '
-                    f'local sett = env.cco("CcoCampaignRoot",""):Call(\'SettlementList.FirstContext(RegionRecordKey == "{c["region"]}")\') '
-                    f'if sett == nil then return "build: no settlement {c["region"]}" end '
-                    f'local slot = sett:Call("BuildingSlotList.At({c["slot_idx"]})") '
-                    f'if slot == nil then return "build: no slot {c["slot_idx"]}" end '
-                    f'slot:Call(\'DatabaseRecordContext("CcoBuildingLevelRecord", "{c["building"]}").IssueCommandForBuildingBrowser(this)\') '
-                    f'return "BUILD {c["building"]} queued: {c["region"]} slot {c["slot_idx"]} ({why})"')
+            code = _build_chunk(c, why)
+        elif c["kind"] in ACTION_CHUNKS or c["kind"] in ("probe", "probe_ui"):
+            # NO cap stamp (only skills and buildings are tagged): taxes, research and stances
+            # have no MCT row, and packs older than today's (2026-11-30, the mod's DAEMON_CAPS)
+            # refuse a tagged order whose row is missing (src/lua/aigen.lua F10 gate). So they
+            # stay untagged until the new pack is the minimum. validate_actions is the
+            # capability gate for them; the probes are read-only and need none.
+            code = (_probe_chunk(c) if c["kind"] == "probe" else _ui_probe_chunk(c) if c["kind"] == "probe_ui"
+                    else ACTION_CHUNKS[c["kind"]](c, why))
+            out.append({"id": c["id"], "kind": "exec", "code": code})
+            continue
         else:
             out.append(c)
             continue
@@ -2834,7 +4009,7 @@ def _read_existing_commands():
     if not os.path.exists(COMMANDS):
         return []
     try:
-        text = open(COMMANDS).read()
+        text = open(COMMANDS, encoding="utf-8", errors="replace").read()
     except OSError:
         return []
     entries = []
@@ -2907,6 +4082,208 @@ def process_executed_report(text):
         _emit_commands(keep)
 
 
+RESULT_WAIT = 5.0  # seconds chat() waits for the game's verdict on its orders; tests shorten it
+_FAILED_RE = re.compile(r"\bfailed = true\b")
+_FAIL_NOTE_RE = re.compile(r'\bfail = ("(?:[^"\\]|\\.)*")')
+_RESULT_RE = re.compile(r"exec result: R (\w+) (ok|already|refused|unconfirmed)\s*([^;]*)")
+_EXECLINE_RE = re.compile(r"\b(EXEC FAIL|EXEC|DROP) (\w+):? ?(.*)$")
+# The executor's turn skip (src/lua/aigen.lua execute_commands): the order was not run because
+# the save is on another turn. The other-campaign SKIP is not this campaign's order: not read.
+_SKIP_TURN_RE = re.compile(r"\bSKIP (\w+): decided on turn (\d+), this save is on turn (\d+)")
+
+
+def _mod_log():
+    """The mod's log (aigen_log.txt, src/lua/aigen.lua:14), beside the commands file in the
+    exchange dir. Taken from COMMANDS so a test that moves COMMANDS never reads the live log."""
+    return os.path.join(os.path.dirname(COMMANDS), "aigen_log.txt")
+
+
+def _log_size():
+    try:
+        return os.path.getsize(_mod_log())
+    except OSError:
+        return None  # no log yet: nothing to wait on
+
+
+def read_results(offset, ids):
+    """{id: (status, reason)} for `ids` from whole log lines written after byte `offset`, plus
+    the set of ids whose EXEC/DROP line (always the mod's last word on an id,
+    src/lua/aigen.lua:906-945) has landed. status: ok / refused / unconfirmed, classified on the
+    code-authored "R <id> <status>" token of the exec result, never on model text. A DROP with
+    no result line (capability off, compile or run error) is a refusal; EXEC FAIL is never done."""
+    ids, res, final = set(ids), {}, set()
+    try:
+        with open(_mod_log(), "rb") as f:
+            f.seek(0, 2)
+            if f.tell() < offset:
+                offset = 0  # the log was replaced: read it all
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        return res, final
+    for line in data.decode("utf-8", "replace").split("\n")[:-1]:  # whole lines only
+        m = _SKIP_TURN_RE.search(line)
+        if m:
+            # refused only when the save is past the order's turn + 1 (the position is gone); a
+            # save BEFORE the stamp still runs it once it reaches that turn, so no verdict yet
+            if m.group(1) in ids and int(m.group(3)) > int(m.group(2)) + 1:  # a later answer wins
+                res[m.group(1)] = ("refused", "turn_moved")
+                final.add(m.group(1))
+            continue
+        m = _RESULT_RE.search(line)
+        if m:
+            if m.group(1) in ids:
+                res[m.group(1)] = (m.group(2), m.group(3).strip())
+            continue
+        m = _EXECLINE_RE.search(line)
+        if not m or m.group(2) not in ids:
+            continue
+        kind, i, rest = m.groups()
+        final.add(i)
+        if kind == "DROP":
+            res[i] = ("refused", "switched off in the game settings" if "capability" in rest
+                      else "the game could not run it")
+        elif kind == "EXEC FAIL":
+            res[i] = ("unconfirmed", "")
+        elif i not in res or res[i][1] == "turn_moved":
+            res[i] = ("unconfirmed", "")  # an older chunk with no result token
+    return res, final
+
+
+def wait_for_results(offset, ids):
+    """Poll the mod log up to RESULT_WAIT seconds until every id has its final line. No log at
+    write time (offset None) means no game to hear from: return at once."""
+    if offset is None or not ids:
+        return {}
+    deadline = time.monotonic() + RESULT_WAIT
+    while True:
+        res, final = read_results(offset, ids)
+        if set(ids) <= final or time.monotonic() >= deadline:
+            return res
+        time.sleep(0.2)
+        poll_executed()
+
+
+def mark_failed(notes):
+    """notes {id: "label (reason)"}: the game refused these. Mark the entry `failed = true` and
+    keep the note on it (same rewrite as process_executed_report), so the dedupe lets a retry
+    through and the next prompt can name it. The mod ignores both fields."""
+    toks = {_id_token(i): n for i, n in notes.items()}
+    keep, changed = [], False
+    for tok, raw in _read_existing_commands():
+        if tok in toks and not _FAILED_RE.search(raw):
+            raw = raw[:-1].rstrip() + f", failed = true, fail = {lua_quote(toks[tok])} }}"
+            changed = True
+        keep.append(raw)
+    if changed:
+        _emit_commands(keep)
+
+
+_PENDING_RE = re.compile(r'\bpending = ("(?:[^"\\]|\\.)*")')
+_PSLOT_RE = re.compile(r'\bpslot = "([^"#]+)#(\d+)"')
+
+
+def _unquote(q):
+    return re.sub(r"\\(.)", lambda x: "\n" if x.group(1) == "n" else x.group(1), q[1:-1])
+
+
+def mark_pending(notes):
+    """notes {id: (label, (region, slot_idx) or None)}: sent but the game's verdict did not
+    arrive inside RESULT_WAIT. Tag the entry so the next chat can settle it from the late log
+    line or from the next state dump (plan 2026-11-29, fake-game cases b and d)."""
+    toks = {_id_token(i): n for i, n in notes.items()}
+    keep, changed = [], False
+    for tok, raw in _read_existing_commands():
+        if tok in toks and not _PENDING_RE.search(raw):
+            label, where = toks[tok]
+            extra = f", pending = {lua_quote(label)}"
+            if where:
+                extra += f', pslot = "{where[0]}#{int(where[1])}"'
+            raw = raw[:-1].rstrip() + extra + " }"
+            changed = True
+        keep.append(raw)
+    if changed:
+        _emit_commands(keep)
+
+
+def _slot_constructing(state, region, idx):
+    for r in (state.get("regions") if isinstance(state, dict) and isinstance(state.get("regions"), list) else []):
+        if r.get("region") == region:
+            for sl in r.get("slots") or []:
+                if sl.get("idx") == idx:
+                    return bool(sl.get("constructing"))
+    return False
+
+
+def drop_spent_cheats():
+    """A cheat entry leaves aigen_commands.lua as soon as the game answered it (any result line).
+    The done-flag lives in the savegame, so loading a save from before the cheat ran would replay
+    a carried entry: free gold twice with no yes. Called after each send and at each chat start
+    (a late answer). Window left: a cheat the game has not answered yet stays until it does."""
+    cheats = {tok.strip('"'): tok for tok, raw in _read_existing_commands() if tok and "CHEAT " in raw}
+    if not cheats:
+        return
+    res, _final = read_results(0, list(cheats))
+    spent = {cheats[i] for i in cheats if res.get(i, (None,))[0] is not None}
+    if spent:
+        _emit_commands([raw for tok, raw in _read_existing_commands() if tok not in spent])
+
+
+def reconcile_late(cid, state):
+    """Settle orders left pending by an earlier chat: a result line that landed after the wait
+    (refused -> failed, so the retry is free; ok -> landed), or a build the fresh dump shows
+    under construction. Returns the labels newly confirmed, for the next prompt."""
+    if cid is None:
+        return []
+    stamp = f"campaign = {lua_quote(cid)}"
+    pend = {}
+    for tok, raw in _read_existing_commands():
+        m = _PENDING_RE.search(raw)
+        if tok and m and stamp in raw and not _FAILED_RE.search(raw):
+            ps = _PSLOT_RE.search(raw)
+            pend[tok] = (_unquote(m.group(1)), (ps.group(1), int(ps.group(2))) if ps else None)
+    if not pend:
+        return []
+    ids = {t.strip('"'): t for t in pend}
+    res, _final = read_results(0, list(ids))
+    refused, landed = {}, set()
+    for i, tok in ids.items():
+        st, why = res.get(i, (None, ""))
+        label, where = pend[tok]
+        if st == "refused":
+            refused[i] = _note_from(label, why)
+        elif st in ("ok", "already") or (where and _slot_constructing(state, *where)):
+            landed.add(tok)
+    if refused:
+        mark_failed(refused)
+    # the journal rows are settled by settle_orders (log answer, second look, turn close)
+    _clear_needs_yes(cid, [m.group(1) for t in landed for m in [re.match(r"research (\S+)$", pend[t][0])] if m])
+    if landed:
+        keep = []
+        for tok, raw in _read_existing_commands():
+            if tok in landed:
+                raw = _PSLOT_RE.sub("", _PENDING_RE.sub("", raw)).replace(", ,", ",")
+                raw = re.sub(r",\s*}$", " }", raw.rstrip())
+            keep.append(raw)
+        _emit_commands(keep)
+    return [pend[t][0] for t in landed]
+
+
+def refused_this_turn(cid, turn):
+    """The notes of every failed entry stamped with exactly this campaign+turn."""
+    if cid is None or not isinstance(turn, int):
+        return []
+    stamp = f"campaign = {lua_quote(cid)}"
+    turn_re = re.compile(rf"\bturn = {int(turn)}(?!\d)")
+    out = []
+    for _tok, raw in _read_existing_commands():
+        m = _FAIL_NOTE_RE.search(raw)
+        if m and _FAILED_RE.search(raw) and stamp in raw and turn_re.search(raw):
+            out.append(re.sub(r"\\(.)", lambda x: "\n" if x.group(1) == "n" else x.group(1),
+                              m.group(1)[1:-1]))
+    return out
+
+
 _last_executed = None  # last aigen_executed.txt body handed to process_executed_report
 
 
@@ -2915,12 +4292,24 @@ def poll_executed():
     dump wait loop, so a chat/sweep in flight does not widen the reload window."""
     global _last_executed
     try:
-        cur = open(EXECUTED).read() if os.path.exists(EXECUTED) else None
+        cur = open(EXECUTED, encoding="utf-8", errors="replace").read() if os.path.exists(EXECUTED) else None
     except OSError:
         return  # torn read; retry next tick
     if cur is not None and cur != _last_executed:
         _last_executed = cur
         process_executed_report(cur)
+
+
+def _load_state_retry(tries=10, pause=0.5):
+    """The mod rewrites aigen_state.json in place (truncate, then write), so the mtime moves
+    before the content is whole. Retry a torn/empty read a few times before failing."""
+    for i in range(tries):
+        try:
+            return json.load(open(STATE, encoding="utf-8", errors="replace"))
+        except ValueError:
+            if i == tries - 1:
+                raise
+            time.sleep(pause)
 
 
 def trigger_and_wait_for_state(rules):
@@ -2937,7 +4326,7 @@ def trigger_and_wait_for_state(rules):
     else:
         print("  no state dump appeared in 30s — is the game running with the mod?")
         return None
-    state = json.load(open(STATE))
+    state = _load_state_retry()
     # first contact: mod had no candidates file -> ship one and re-trigger once
     if any(not isinstance(c.get("skills"), list) for c in (state.get("characters") or [])):
         print("  shipping skill candidates for", (state.get("faction") or ""))
@@ -2945,7 +4334,7 @@ def trigger_and_wait_for_state(rules):
         inplace_write(TRIGGER, uuid.uuid4().hex)
         time.sleep(3)
         if os.path.exists(STATE):
-            state = json.load(open(STATE))
+            state = _load_state_retry()
     return state
 
 
@@ -2954,6 +4343,10 @@ def sweep(rules):
     if state is None:
         return
     cid = campaign_id(state)
+    try:  # a new turn closes the last turn's books before anything new; never costs the sweep
+        settle_orders(cid, state)
+    except Exception as e:
+        print(f"  (order settle failed: {type(e).__name__}: {e})")
     # Refresh the sandbox plan against THIS state before deciding. It costs 0.3s against a
     # ~9s model call, so there is no reason to serve a stale plan: the previous one was
     # computed for a different treasury, and possibly a different set of slots. Failure is
@@ -2966,46 +4359,136 @@ def sweep(rules):
     prefs, _mct_note = apply_dumped_settings(cid, state, prefs)
     if _mct_note:
         print("  " + _mct_note)
-    # A file/hotkey sweep carries no requested purpose or explicit confirmation.  It must
-    # never revive one from transcript text, so it cannot spend on a generic sweep.
-    print("sweep: no building order — name one specific purpose in chat first")
-    journal_record(cid, state, [])
-    return
+    perms = permissions(prefs)
+    turn = state.get("turn")
+    # Dial steps 1-3 never spend here: a file/hotkey sweep carries no request of his, and must
+    # never revive one from transcript text.
+    if perms["sweep_share"] is None or not perms["sweep_types"]:
+        print("sweep: no order (Alfred spends on his own only at steps 4 and 5 of the dial)")
+        journal_record(cid, state, [])
+        return
+    if cid is None or _auto_turn(cid) == turn:
+        print("sweep: this turn's automatic orders already ran" if cid else "sweep: no campaign id, no orders")
+        return
+    # One paid call and one spend per turn, whatever happens next. FAIL CLOSED (review
+    # 2026-11-30): this record is the only thing that stops a second spend in the same turn
+    # (reloading the turn-start autosave makes the mod ask for a second sweep), so when it
+    # cannot be written, nothing is spent this turn.
+    if not _save_auto_turn(cid, turn):
+        print("sweep: no automatic orders this turn (could not record that the turn ran)")
+        return
+    auto_turn(rules, state, cid, prefs)
 
 
-# Owner, after using it: "the ai feels very dumb and verbose right now."
-# He was right on both counts, and both were this prompt's fault.
-#   VERBOSE: nothing here asked for brevity, only a 1200-char ceiling — so he wrote to the
-#   ceiling every time, in a chat window 58 characters wide.
-#   DUMB: "only act if the player clearly asked" made him re-confirm after the player had
-#   already said "queue the plaza please". The Python act gate is the real guard, so this
-#   line can stop hedging and let him act.
+def _auto_turn(cid):  # campaign -> last turn the sweep spent on
+    return _read_object(_beside_prefs("auto_turns.json")).get(cid)
+
+
+def _save_auto_turn(cid, turn):
+    """Record that this turn's automatic run happened. True only when the record reads back."""
+    try:
+        _save_campaign_blob(_beside_prefs("auto_turns.json"), cid, turn)
+    except Exception as e:
+        print(f"  (automatic turn not recorded: {e})")
+        return False
+    return _auto_turn(cid) == turn
+
+
+AUTO_MESSAGE = ("Start of turn {turn}. He set Alfred to spend on his own each turn, so this is a "
+                "request: order what pays most within the spendable gold shown above, and spend any "
+                "unspent skill points you may spend (they cost no gold); order nothing only if nothing "
+                "pays. Keep the reply to one short line.")
+
+
+def sweep_prefs(state, prefs):
+    """The prefs the turn sweep runs on: only the allowed types it may use (never diplomacy or
+    cheats), the dial as "when asked" (his standing order is the request), and the reserve
+    raised so the spendable gold is the step's budget: step 4 AUTONOMY_SMALL_SHARE of the gold
+    above the reserve, step 5 all of it. validate() enforces that floor in code, cumulatively,
+    so the model cannot spend past the budget whatever it answers."""
+    perms = permissions(prefs)
+    floor = effective_floor(state, prefs)
+    above = _spendable(state, floor)
+    budget = int(above * perms["sweep_share"])
+    caps = {k: k in perms["sweep_types"] for k in CAPABILITIES}
+    return dict(prefs, capabilities=caps, cheats=False, autonomy=AUTONOMY_DEFAULT,
+                reserve_floor=floor + above - budget), budget
+
+
+def auto_turn(rules, state, cid, prefs):
+    """Dial steps 4 and 5: the same prompt, validate and execute path as chat, with no message
+    of his. Each order lands in the journal like a chat order, so his page shows it."""
+    turn = state.get("turn")
+    sp, budget = sweep_prefs(state, prefs)
+    print(f"sweep: automatic turn {turn}, budget {budget} gold above the reserve")
+    prompt, ups = build_chat_prompt(rules, state, AUTO_MESSAGE.format(turn=turn), (),
+                                    load_journal(cid), sp)
+    reply, decision, err = _chat_call(prompt, system=chat_system(permissions(sp)))
+    if err:
+        print(f"sweep: no automatic orders ({err})")
+        journal_record(cid, state, [])
+        return []
+    decision = _intent_gate(decision)
+    dropped = []
+    cmds = validate(decision, rules, state, ups, sp, dropped=dropped)
+    cmds = _dedupe_sent(rules, state, cid, turn, cmds, dropped)
+    cmds += validate_actions(decision, rules, state, sp, dropped)  # confirm never pre-approved
+    for c in cmds:
+        c["why"] = ("automatic: " + str(c.get("why") or "")).strip()
+        c["auto"] = True  # the order log's `auto` field; write_commands sends only named fields
+    results = _send_orders(rules, state, cid, turn, cmds, dropped)
+    print("sweep: " + _outcome_line(cmds, dropped, rules, state, results))
+    return cmds
+
+
+# Facts and the answer format only; no scripted conversation (alfred-20261022-model-decides:
+# "let the model decide what to do and j give it the infrastructure to actually do the things").
 CHAT_SYSTEM = """You are Alfred, campaign administrator to a Total War: Warhammer 3 player, \
-talking to him in a narrow in-game chat window. You handle settlement construction and \
-unspent skill points.
+talking to him in a narrow in-game chat window. You advise on the whole campaign: threats, \
+armies, money, provinces, war and diplomacy. Today you can order buildings, skill points and \
+his settings, plus tax exemption, research and army stance once he switches those on; \
+everything else is advice for now.
 
-HOW TO WRITE. Be brief. Answer as long as the question needs — short for an order, fuller \
-for advice — never pad to fill space and never cut an answer short of what he asked. No \
-preamble, no restating his question, no summary at the end, no "my lord". Never repeat a \
-number he can already see unless it changes your answer. Do not say what you did NOT do. \
-Use a numbered list whenever you offer options; plain sentences otherwise. When answering \
-whether to save or spend, name the chosen listed income option and its printed payback in \
-turns.
+HOW TO WRITE. Short plain sentences, display names only (never an internal key or a slot \
+number), no em dashes. Answer as long as the question needs. A thank-you or a greeting gets \
+one short line back, with no campaign report.
 
-HOW TO ACT. If he asks you to do something, DO IT — do not ask him to confirm what he just \
-told you. Buildings are named: he will say "Plaza", you must emit the key beside it. If his \
-words match no option, say so in one line and name the closest one. Only ask a question \
-back when two options genuinely fit and the choice changes the outcome. When you issue a \
-command, tell him the order was SENT this turn — never that it is queued or done; the game \
-confirms it asynchronously and you will not know the result until he tells you. An order \
-sent is not built: never claim a building exists, is upgraded, or is finished unless the \
-state itself lists it — a command you sent, even last turn, proves nothing about now. When \
-a SYSTEM NOTE says a gate found nothing or needs him to choose, explain that in your own \
-words — never a stock phrase, and never invent a reason the note didn't give you. When a \
-SYSTEM NOTE hands you a numbered list of options, present exactly those, in that order, \
-best first, and end with a short line inviting a pick by number — never a bare question \
-with no options, and never a guess.
-A specific requested building role or unit is an instruction: match it to a listed option by its displayed name, key, unlocks, or function, and do not replace it with a generic economy choice when that listed option is legal and affordable. Use only the option's printed legal slot(s); do not invent a CA ban, requirement, or location restriction that is not printed.
+WHAT YOU CAN DO. You decide what he wants: answer a question, or act on it. A question gets \
+an answer, not an order. Start every answer with "intent": "request" when he asks you to \
+do, take, build, spend or change something; "question" when he asks for information or \
+advice; "chat" for anything else (a greeting, a test, a remark). Only a request carries \
+orders or settings changes; anything else gets a reply and no orders. If he has not asked you \
+to do something, order nothing and just reply. When he asks you to take, pick or build something without naming \
+which (say "take a skill for Tyrion"), choose the best legal option yourself and order it. When he names a skill or building you \
+cannot order, say why and order nothing in its place; offer the alternatives and let him pick. To act, put the \
+orders in "skills" and "buildings"; the system checks each one against the game's rules and \
+then appends a line saying exactly what was sent to the game and what was not, and why. So \
+never claim yourself that something was sent, queued or done; just say what you are doing. \
+An order sent is not built: the game runs it asynchronously, so never claim a building \
+exists, is upgraded, or is finished unless the state lists it. Nothing already sent can be \
+cancelled from here; he can cancel a build in that settlement's build queue in-game. To \
+change his settings when he asks, use "prefs": reserve_floor (gold, never below \
+{RESERVE_FLOOR_MIN}, the floor is his safety setting), stance (economy, military, hold, \
+balanced), autonomy (1 advice only, 2 he confirms each order, 3 when asked, 4 a little each \
+turn, 5 full each turn; raising it to 4 or 5 is held until he replies yes in this chat: tell him "that waits for your yes"), capabilities \
+({"buildings", "skills", "taxes", "research", "stances": true/false}; turn one on only when he asks). ACTIONS: tax exemption, research and army stance go in \
+"actions" exactly as the ACTIONS list shows, only when that action is listed (a switched-off \
+one is named on the "Off in this campaign" line: say it is off); the game is checked first and asked again after, and \
+replacing a current research waits for his yes. An option marked \
+"over your reserve by N" will be refused until the treasury grows by N; the floor is his \
+safety setting, so never suggest lowering the reserve floor to get an order through. A type on the "Off in this campaign" line is switched off by his setting, not a \
+fault: if he asks for one, say it is switched off and that he can turn it on in Alfred's settings or by \
+asking you (building orders and skill spending also have a box on the Alfred page of the Mod Configuration Tool). Each option may print its reviewed purpose (income, growth, public \
+order, recruitment, settlement defence) as a fact.
+
+ADVICE. For advice, tactics or a plan, use only the facts given: money and upkeep, armies \
+(units, upkeep, stance, AP), who he is at war with, allied with or has met, and each region's \
+control, siege and corruption. Lead with the most urgent: a settlement under siege, control at \
+or below zero, losing money, a war. Name the real region, faction or lord. You cannot see enemy \
+armies or their strength, unit health, the map or distances, or treaties beyond war, alliance \
+and met; say these are unknown, never guess. You cannot recruit, move armies or do diplomacy \
+yet: say so plainly, then advise what he can do himself. A turn plan is three or four short \
+points. Advice is never an order.
 
 THE GAME. It is an economy builder. Money buys armies, armies take regions, regions make \
 more money. Every building you pick should end up serving one of: more money, better armies, \
@@ -3066,466 +4549,188 @@ because CA says so.
 RULES. Choose ONLY from the enumerated options — never invent a key. For each building command, \
 copy one exact `(region=..., slot=..., building=...)` tuple from a NEW option, or the exact \
 triple on an UPGRADE option; do not derive, rename, or translate any field. On RETRY, correct \
-the prior JSON by copying that exact triple. Use display names only in reply text. Never spend below the \
-reserve floor. Prefer economy early. Commands are discarded unless he asked for action, so \
-there is nothing to gain by issuing them uninvited. In your reply, refer to factions, \
-regions, buildings and lords by their display names — never by an internal key.
+the prior JSON by copying that exact triple. An order below the reserve floor is refused. In \
+your reply, refer to factions, regions, buildings and lords by their display names.
 
-Reply with ONLY a JSON object: {"reply": "<plain text, <=600 chars>", "skills": \
+Reply with ONLY a JSON object: {"intent": "request|question|chat", "reply": "<plain text, <=600 chars>", "skills": \
 [{"cqi": <int>, "skill": "<key>", "why": "<8 words max>"}], "buildings": [{"region": \
-"<key>", "slot_idx": <int>, "building": "<key>", "cost": <int>, "why": "<8 words max>"}]}. \
-skills/buildings are optional (omit or empty list if none). No other text."""
-
-
-_RECRUITMENT_ROLE_ALIASES = {
-    "infantry": "infantry", "melee infantry": "melee_infantry",
-    "ranged infantry": "ranged_infantry", "missile infantry": "missile_infantry",
-    "cavalry": "cavalry", "shock cavalry": "shock_cavalry",
-    "missile cavalry": "missile_cavalry", "melee cavalry": "melee_cavalry",
-    "chariot": "chariots", "chariots": "chariots", "monster": "monsters",
-    "monsters": "monsters", "artillery": "artillery", "war machine": "war_machine",
-    "war machines": "war_machine",
-}
-
-
-def _recruitment_subject(message):
-    match = re.search(r"\brecruit(?:ment)?(?:\s+(?:for|of))?\s+(.+?)\s*$", message or "", re.I)
-    if not match:
-        return ""
-    return re.sub(r"[^a-z0-9]+", " ", match.group(1).lower()).strip()
-
-
-def requested_purpose(message, labels=None, policy=None, rules=None):
-    """Return (immutable request, problem).  Vague or unsupported requests do not guess."""
-    low = " ".join((message or "").lower().replace("-", " ").split())
-    found = set()
-    if re.search(r"\b(income|money|revenue)\b", low):
-        found.add("income")
-    if re.search(r"\bgrowth\b", low):
-        found.add("growth")
-    if re.search(r"\b(public order|publicorder|control)\b", low):
-        found.add("public_order")
-    if re.search(r"\b(wall|walls|garrison)\b", low):
-        found.add("settlement_defence")
-    if re.search(r"\brecruit(?:ment)?\b", low):
-        subject = _recruitment_subject(low)
-        requested = {role for phrase, role in _RECRUITMENT_ROLE_ALIASES.items()
-                     if subject == phrase}
-        aliases = {_unit_name(name): keys for name, keys in ((policy or {}).get("unit_aliases") or {}).items()}
-        stats = ((rules or {}).get("units") or {}).get("stats") or {}
-        if subject and (subject in aliases or any(
-                subject == _unit_name(stats.get("name"))
-                for stats in stats.values() if isinstance(stats, dict))):
-            found.add(("recruitment", "unit", subject))
-        elif len(requested) == 1 and next(iter(requested)) in ((policy or {}).get("role_map") or {}):
-            found.add(("recruitment", "role", next(iter(requested))))
-        else:
-            return None, "Name an exact known unit or a reviewed recruitment role, such as ranged infantry or cavalry."
-    if len(found) == 1:
-        found = found.pop()
-        if isinstance(found, tuple):
-            purpose, kind, value = found
-            return {"purpose": purpose, "target": {"kind": kind, "value": value}}, None
-        return {"purpose": found}, None
-    if len(found) > 1:
-        return None, "Choose one building purpose: income, growth, public order, recruitment, or settlement defence."
-    if re.search(r"\b(defence|defense|military|economy)\b", low):
-        return None, "Name one specific purpose: income, growth, public order, a recruitment role, or walls/garrison."
-    return None, None
-
-
-def _explicit_purpose_followup(message):
-    low = " ".join((message or "").lower().split())
-    return low in ACT_CONFIRMATIONS or low in {
-        "do it", "go ahead", "make it so", "handle it", "sort it", "take care of it",
-        "proceed", "execute",
-    }
-
-
-def pending_purpose(cid, turn, message):
-    """Consume one explicit same-campaign, same-turn confirmation; unrelated chat expires it."""
-    global _PENDING_PURPOSE
-    pending = _PENDING_PURPOSE
-    if not pending:
-        return None
-    if pending["campaign_id"] != cid or pending["turn"] != turn:
-        _PENDING_PURPOSE = None
-        return None
-    if _explicit_purpose_followup(message):
-        _PENDING_PURPOSE = None
-        return pending["request"]
-    _PENDING_PURPOSE = None
-    return None
-
-
-def remember_purpose(cid, turn, request):
-    global _PENDING_PURPOSE
-    request = _purpose_request(request)
-    if isinstance(cid, str) and isinstance(turn, int) and request is not None:
-        _PENDING_PURPOSE = {"campaign_id": cid, "turn": turn, "request": request}
-
-
-# ---------------------------------------------------------------- numbered-options offer
-#
-# Owner, 2026-09-16 (DECISIONS.md ids alfred-20260916-reply-options,
-# alfred-20260916-unsure-options): "also would be better if gemini responded with options
-# like claude does" / "if unsure come back with option". Whenever chat() would otherwise
-# leave the player to guess (several legal buildings fit, or a question with nothing named),
-# it offers a short numbered list instead of a bare question — and a follow-up naming one BY
-# NUMBER acts on it at once, the same way a single-legal-option request already does.
-#
-# The list Alfred actually presented must be the one a pick resolves against, or "2" could
-# silently mean a different building than the one the player read. So the OFFERED subset —
-# never re-derived, never re-ranked — is what gets remembered, exactly as with
-# _PENDING_PURPOSE, and a turn/campaign mismatch discards it the same way.
-_PENDING_OPTIONS = None
-MAX_OFFERED_OPTIONS = 5
-
-
-def _describe_option(rules, u):
-    """One line for a numbered offer — display name, where, cost, and CA's own effect hint
-    (income buildings get their payback-in-turns via _fx_str, same as the option list)."""
-    levels = (rules.get("buildings") or {}).get("levels") or {}
-    name = (levels.get(u["building"]) or {}).get("name") or u.get("name") or u["building"]
-    bits = [f"cost {u['cost']}"]
-    fx = _fx_str(u)
-    if fx:
-        bits.append(fx)
-    return f"{name} at {_region_name(rules, u['region'])} ({', '.join(bits)})"
-
-
-# "no" alone is too broad a substring match: "no gold" and "no problem" contain the word "no"
-# without pushing back on anything. Restricted to "no" as the WHOLE message's leading word,
-# only when followed by end-of-message, a comma, or a period — never when it leads straight
-# into another word ("no gold"). The other pushback words stay plain substrings; they don't
-# have "no"'s false-positive-as-a-determiner problem.
-# REVERT CHECK (executed): reverting to the old bare `\bno\b` (matching "no" anywhere as its
-# own word) makes the "no gold" test below fail — it would be misread as pushback.
-_PUSHBACK_RE = re.compile(
-    r"\b(not|isn't|isnt|didn't|didnt|wrong)\b|^\s*no\b(?:[,.]|\s*$)", re.I)
-
-# The wrapper cannot cancel or undo a command it already wrote to aigen_commands.lua — that
-# has to happen in-game. Used only against the fact that the last thing decided this turn was
-# already sent (see chat()'s dedupe-collapse fix).
-_CANCEL_RE = re.compile(r"\b(cancel|undo|revert|take\s+back|stop\s+that)\b", re.I)
-
-# A question about which offered option costs least/most — the SYSTEM NOTE for these must
-# tell the model to answer directly from the costs already printed in the option list,
-# instead of just re-listing them (finding: "whats the cheapest option overall" went
-# unanswered even though the cost was right there in the prompt).
-COST_QUESTION_RE = re.compile(r"\b(cheap|cheapest|expensive|priciest|cost|costs|price)\b", re.I)
-
-# A "<Name> at <Region> (cost <N>" phrase — the shape a cost/comparison reply's own numbered
-# list uses (real-Gemini pass 2, finding #5: a "most expensive" answer invented two buildings
-# and a fake region name in exactly this shape). Used by _reply_has_unlisted_building below.
-_NAMED_OPTION_RE = re.compile(r"([A-Za-z][\w'’\-]*(?:\s+[A-Za-z][\w'’\-]*)*?)\s+at\s+"
-                              r"([A-Za-z][\w'’\-]*(?:\s+[A-Za-z][\w'’\-]*)*?)\s*"
-                              r"\(cost\s+(\d+)", re.I)
-
-
-def _reply_has_unlisted_building(reply, rules, options):
-    """A targeted hallucination check for a cost/comparison-question reply: a
-    '<Name> at <Region> (cost <N>' phrase in the model's own text that names a building,
-    region, or price combination that isn't one of the `options` it was actually offered is
-    treated as invented. Deliberately narrow — it only catches this exact printed shape, the
-    one the model itself used when it fabricated buildings — not a general fact-checker."""
-    if not reply or not options:
-        return False
-    levels = (rules.get("buildings") or {}).get("levels") or {}
-    legal = set()
-    for u in options:
-        name = (levels.get(u["building"]) or {}).get("name") or u.get("name") or u["building"]
-        legal.add((name.strip().lower(), _region_name(rules, u["region"]).strip().lower(),
-                   u.get("cost")))
-    for m in _NAMED_OPTION_RE.finditer(reply):
-        found = (m.group(1).strip().lower(), m.group(2).strip().lower(), int(m.group(3)))
-        if found not in legal:
-            return True
-    return False
-
-
-# "most expensive"/"cheapest" — used both to steer the SYSTEM NOTE and to post-check the
-# reply actually named the TRUE extreme among what was offered (real-Gemini pass 3, finding
-# #3: "and whats the most expensive one" got a truncated, correctly-real-but-INCOMPLETE list
-# that quietly dropped the actual most expensive option).
-_SUPERLATIVE_MIN_RE = re.compile(r"\bcheap(?:est)?\b", re.I)
-_SUPERLATIVE_MAX_RE = re.compile(r"\b(most\s+expensive|priciest|expensive)\b", re.I)
-
-
-def _reply_misses_superlative(reply, rules, options, message):
-    """For a "most expensive"/"cheapest" question, the reply must name the option that is
-    ACTUALLY the max/min cost among what was offered — a truncated or reordered re-list that
-    quietly omits it answers a different, unasked question. Narrow like
-    _reply_has_unlisted_building: only fires when the message asks for a specific extreme and
-    `reply` never says that option's display name at all."""
-    if not reply or not options:
-        return False
-    low = " ".join((message or "").lower().split())
-    want_min = bool(_SUPERLATIVE_MIN_RE.search(low))
-    want_max = bool(_SUPERLATIVE_MAX_RE.search(low))
-    if not (want_min or want_max) or (want_min and want_max):
-        return False
-    target = (min if want_min else max)(options, key=lambda u: u.get("cost") or 0)
-    levels = (rules.get("buildings") or {}).get("levels") or {}
-    name = (levels.get(target["building"]) or {}).get("name") or target.get("name") \
-        or target["building"]
-    return name.strip().lower() not in reply.lower()
-
-
-# Comparison/alternative vocabulary meaning "not the thing that was already sent" — used to
-# stop the already-sent override from firing on a message that names (even vaguely) something
-# ELSE (real-Gemini pass 3, finding #2: "the expensive one" after the cheap one shipped got
-# told "that was already sent", which is misleading about the one actually asked for).
-_DIFFERENT_TARGET_RE = re.compile(
-    r"\b(other|another|different|instead|expensive|priciest|cheap|cheapest)\b", re.I)
-
-# Bare/short state-metric queries (real-Gemini pass 3, finding #4: "income"/"treasury" are in
-# chat_prompt_intent's own "question" set and still drifted into a building re-list without an
-# explicit note; "upkeep percent"/"corruption level" aren't in that set at all and fell
-# through to intent="both", which offers buildings outright). Filler words are stripped so
-# "whats my public order like" reduces the same way a bare "public order" does.
-_METRIC_FILLER_RE = re.compile(
-    r"\b(whats|what's|what is|what|hows|how's|my|our|the|percent|level|like|doing|right now)\b",
-    re.I)
-_METRIC_KEYS = {"income": "income", "treasury": "treasury", "gold": "treasury",
-                "money": "treasury", "upkeep": "upkeep", "public order": "public_order",
-                "growth": "growth", "control": "control", "corruption": "corruption"}
-
-
-def _metric_query(message):
-    """A bare/short factual query naming a state metric with no act marker — the caller only
-    uses this when `not may_act` already, so an order that happens to mention "income"
-    ("build something for income") is never intercepted here."""
-    low = " ".join((message or "").lower().split()).strip(" ?!.")
-    stripped = " ".join(_METRIC_FILLER_RE.sub(" ", low).split())
-    return _METRIC_KEYS.get(stripped)
-
-
-def _state_metric_fact(state, metric):
-    """The real number for a faction-wide metric, or None for a per-region one (public
-    order/growth/control/corruption vary by region — no single faction figure to state, but
-    the prompt already renders them per region, so the note points there instead)."""
-    if metric == "income":
-        return f"income is {state.get('income', '?')} gold/turn, net {state.get('net_income', '?')}"
-    if metric == "treasury":
-        return f"treasury is {state.get('treasury', '?')} gold"
-    if metric == "upkeep":
-        uip = state.get("upkeep_income_percent")
-        return (f"upkeep is {uip}% of income" if isinstance(uip, (int, float))
-                else "upkeep isn't in this state dump")
-    return None
-
-
-def _already_sent_phrasing(base_desc, message):
-    """The tail of an "already sent" SYSTEM NOTE. Plain by default. When the player's
-    message pushes back — "not", "isn't", "didn't", "no", "wrong" — the model is told to
-    acknowledge the disagreement, explain the order already left this turn and will show in
-    the settlement's build queue next time the panel refreshes, and offer to send it again
-    only if he says so next turn, instead of just repeating "already sent" (real-Gemini
-    replay wording bounce, 2026-09-16)."""
-    if _PUSHBACK_RE.search(" ".join((message or "").lower().split())):
-        return (base_desc + "; he seems to disagree — acknowledge that, explain the order "
-                "already left this turn and will show in the settlement's build queue next "
-                "time the panel refreshes, and offer to send it again only if he says so "
-                "next turn")
-    return base_desc + "; tell him it was already sent, do not send it again"
-
-
-def _offer_note(cid, turn, rules, candidates, context):
-    """Build the SYSTEM NOTE for 'present these options, best first' and remember exactly
-    what was offered (capped, in this order) so a later pick resolves unambiguously.
-
-    A single-item offer ends with "Say yes to order it" instead of "Pick one by number" —
-    there is nothing to number when only one option exists (real-Gemini replay wording
-    bounce, 2026-09-16)."""
-    offered = list(candidates[:MAX_OFFERED_OPTIONS])
-    remember_options(cid, turn, offered)
-    lines = [f"{i + 1}) {_describe_option(rules, u)}" for i, u in enumerate(offered)]
-    invite = ("Say yes to order it." if len(offered) == 1
-              else "Pick one by number.")
-    return (context + " Present exactly these options to him, numbered exactly as listed, "
-            "best first, in your own words — never invent, guess, or reorder them:\n" +
-            "\n".join(lines) +
-            f"\nEnd with one short line inviting him to respond: {invite} Issue no "
-            "building command until he does.")
-
-
-def remember_options(cid, turn, options):
-    global _PENDING_OPTIONS
-    if isinstance(cid, str) and isinstance(turn, int) and options:
-        _PENDING_OPTIONS = {"campaign_id": cid, "turn": turn, "options": list(options)}
-
-
-def pending_options(cid, turn):
-    """The list Alfred just offered, if it's still this exact campaign+turn — a stale list
-    (an earlier turn, or a different campaign) is discarded, never guessed against."""
-    global _PENDING_OPTIONS
-    pending = _PENDING_OPTIONS
-    if not pending:
-        return None
-    if pending["campaign_id"] != cid or pending["turn"] != turn:
-        _PENDING_OPTIONS = None
-        return None
-    return pending["options"]
-
-
-# The last single building candidate chat() decided on THIS turn — whether it fired, or was
-# already sent — so a vague follow-up ("rerun it", "no its not queue") that narrows to
-# nothing new can still be told "already sent" instead of a fresh numbered list. Bounce
-# review, real Gemini replay: after an order went through, "rerun it" re-printed the
-# numbered list instead of saying the thing it clearly meant was already done.
-_LAST_SINGLE_CANDIDATE = None
-
-
-def remember_last_candidate(cid, turn, u):
-    global _LAST_SINGLE_CANDIDATE
-    if isinstance(cid, str) and isinstance(turn, int):
-        _LAST_SINGLE_CANDIDATE = {"campaign_id": cid, "turn": turn, "region": u["region"],
-                                   "slot_idx": u["slot_idx"], "building": u["building"]}
-
-
-def last_candidate(cid, turn):
-    p = _LAST_SINGLE_CANDIDATE
-    if not p or p["campaign_id"] != cid or p["turn"] != turn:
-        return None
-    return p
-
-
-_ORDINAL_WORDS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5}
-
-# Filler that wraps a direct order/confirmation/pick without changing what it means — "do it
-# NOW", "JUST do it", "OK do it", "YES, do the second", "go for it PLS". Box 13 follow-up
-# (coordinator, item 1): the plain forms already worked; these did not, because
-# _QUESTION_OVERRIDE_RE/_SOLE_OPTION_CONFIRM_RE/_PICK_NUMBER_RE all matched the WHOLE message
-# with no room for a leading/trailing pleasantry.
-_CONFIRM_WRAP_LEAD_RE = re.compile(r"^(?:just|ok|okay|yes)[,\s]+", re.I)
-_CONFIRM_WRAP_TAIL_RE = re.compile(r"\s+(?:now|please|pls)$", re.I)
-
-
-def _strip_confirm_wrapper(low):
-    """Strip one leading 'just'/'ok'/'okay'/'yes[,]' and one trailing 'now'/'please'/'pls'
-    from an already-lowercased, whitespace-normalized message. Used ONLY to decide whether a
-    message IS a direct order/confirmation/pick — never to build player-facing text."""
-    out = _CONFIRM_WRAP_LEAD_RE.sub("", low, count=1)
-    out = _CONFIRM_WRAP_TAIL_RE.sub("", out, count=1)
-    return out
-
-
-# The whole (normalized) message must match one of: a bare number/ordinal, or one of these
-# small lead-in phrases followed by a number/ordinal, with only "one" and/or "please" allowed
-# to trail. Anything else around the number means it wasn't a pick.
-#
-# "no, " is a lead-in too (box 13, real-Gemini pass 2, finding #4): "no, the second one" is an
-# AFFIRMATION of a choice ("no [not what I said before], [I mean] the second one"), not a
-# refusal — "no" alone, or "no" followed by anything that isn't a number/ordinal phrase (e.g.
-# "no, don't"), still falls through to None here exactly as before, since the comma-plus-pick
-# shape is the only thing this adds.
-# "do the second"/"do 2" are pick lead-ins too (box 13, item 0: `_is_question`'s override
-# whitelists these as orders, not questions — this is what then resolves WHICH one).
-_PICK_LEAD = (r"(?:the\s+|option\s*#?\s*|number\s*#?\s*|#\s*|lets\s+do\s+|let's\s+do\s+|"
-              r"go\s+with\s+|take\s+(?:the\s+)?|no,\s+(?:the\s+)?|do\s+(?:the\s+)?)?")
-_PICK_TAIL = r"(?:\s+one)?(?:\s+please)?"
-_PICK_NUMBER_RE = re.compile(
-    _PICK_LEAD + r"(?:(\d+)(?:st|nd|rd|th)?|(first|second|third|fourth|fifth))" + _PICK_TAIL)
-
-
-def _extract_pick_number(message):
-    """The plain 1-based number a message seems to be picking, regardless of whether it is
-    in range — used both to resolve a pick and to catch an OUT-OF-RANGE one ("2" with only
-    one option offered), so Alfred can say so instead of silently doing something else, or
-    silently doing nothing.
-
-    MEASURED 2026-09-16 (bounce review, round 2): the previous version was a bare
-    `\\b(\\d+)\\b` search anywhere in the message, so "build 2 farms" or "what about slot 2"
-    picked option 2 by accident. Fixed to require the digit to BE the whole message, or
-    immediately follow "option"/"number"/"#" with nothing after it.
-
-    MEASURED 2026-09-16 (bounce review, round 3): ordinal WORDS ("first", "second", "1st")
-    were still matched anywhere in the message with `re.search`, so "first i need money" and
-    "second, what about walls" issued real builds while an offer was pending. Ordinals now
-    get the same whole-message discipline as digits: the entire (normalized) message must be
-    a bare number/ordinal, or one of a short list of natural lead-ins ("option 2 please",
-    "lets do 2", "go with 2", "take the first", "the second one") — never a number or ordinal
-    sitting inside an unrelated sentence."""
-    low = " ".join((message or "").lower().split())
-    stripped = _strip_confirm_wrapper(low.strip(" ?!."))
-    m = _PICK_NUMBER_RE.fullmatch(stripped)
-    if not m:
-        return None
-    if m.group(1):
-        return int(m.group(1))
-    return _ORDINAL_WORDS[m.group(2)]
-
-
-_SOLE_OPTION_CONFIRM_RE = re.compile(
-    r"^(?:yes|yep|yeah|yup|go|ok|okay|sure|confirm|y|do\s+it|do\s+that|go\s+for\s+it)$", re.I)
-
-
-def _parse_pick(message, options):
-    """A bare number ("2"), "option 2", an ordinal word/suffix ("the second", "1st"), or a
-    message that names exactly one offered option, resolved to its 0-based index — or None
-    when nothing in `options` is clearly meant, OR the picked number is out of range (the
-    caller checks that separately via _extract_pick_number, to report "no option N" rather
-    than silently falling through)."""
-    if not options:
-        return None
-    n = _extract_pick_number(message)
-    if n is not None:
-        return n - 1 if 1 <= n <= len(options) else None
-    low = " ".join((message or "").lower().split())
-    # "do it"/"do that"/"go for it" (and the plain bare confirmations) name no number, so
-    # they can only ever resolve when there's exactly ONE thing they could mean.
-    if len(options) == 1 and _SOLE_OPTION_CONFIRM_RE.match(
-            _strip_confirm_wrapper(low.strip(" .!"))):
-        return 0
-    # COST VOCABULARY: "the cheap one"/"the cheapest" is unambiguous — resolve to whichever
-    # offered option actually costs least. "the expensive one"/"the best one" is deliberately
-    # NOT handled here: "best" is subjective (not literally the highest-priced option) and
-    # resolving it would be a guess dressed up as a pick, so those fall through to None and
-    # the caller re-lists instead.
-    if re.search(r"\bcheap(?:est)?\b", low):
-        return min(range(len(options)), key=lambda i: options[i].get("cost") or 0)
-    hits = [i for i, u in enumerate(options)
-            if (u.get("name") and u["name"].lower() in low)
-            or u["building"].replace("_", " ").lower() in low]
-    return hits[0] if len(hits) == 1 else None
-
-
-def _find_option(ups, u):
-    """The CURRENT legal dict matching a remembered option's triple, or None if the state
-    moved on and it's no longer legal (slot filled, turn advanced, funds changed the list)."""
-    return next((x for x in ups if x["region"] == u["region"]
-                 and x["slot_idx"] == u["slot_idx"] and x["building"] == u["building"]), None)
-
-
-def chat_prompt_intent(message):
-    """Select a render-only chat view; unknown or mixed requests keep every option."""
-    low = " ".join((message or "").lower().split())
-    skills = bool(re.search(r"\b(skill|talent|spec|level\s+up|skill\s+up|put\s+points|"
-                            r"assign)\b", low))
-    buildings = bool(re.search(r"\b(build|building|upgrade|construct|queue|settlement|slot|"
-                               r"barracks|farm|port|plaza)\b", low))
-    if skills == buildings:
-        status = re.sub(r"[^a-z0-9]+", " ", low.replace("\'", "").replace("’", "")).strip()
-        return "question" if status in {
-            "situation", "status", "income", "treasury", "war", "at war", "armies",
-            "public order", "control", "whats the situation", "what is the situation",
-            "how are we doing",
-        } else "both"
-    return "skills" if skills else "buildings"
-
-
-def build_chat_prompt(rules, state, message, history=(), journal=(), prefs=None, intent=None,
-                      purpose=None):
-    prompt, ups = build_prompt(rules, state, journal, prefs,
-                               intent or chat_prompt_intent(message), purpose)
+"<key>", "slot_idx": <int>, "building": "<key>", "cost": <int>, "why": "<8 words max>"}], \
+"actions": [{"action": "set_tax_exempt|start_research|set_army_stance", ...}], \
+"prefs": {"reserve_floor": <int>, "stance": "<name>", "autonomy": <1-5>, "capabilities": {...}}}. \
+skills/buildings/actions/prefs are optional (omit or empty if none). No other text."""
+
+_SYS_ORDERS = ('"skills": [{"cqi": <int>, "skill": "<key>", "why": "<8 words max>"}], "buildings": [{"region": '
+               '"<key>", "slot_idx": <int>, "building": "<key>", "cost": <int>, "why": "<8 words max>"}], ')
+_SYS_ACTIONS = '"actions": [{"action": "set_tax_exempt|start_research|set_army_stance", ...}], '
+assert _SYS_ORDERS in CHAT_SYSTEM and _SYS_ACTIONS in CHAT_SYSTEM  # an edit above must keep these exact
+
+
+def chat_system(perms=None):
+    """CHAT_SYSTEM with the answer format cut to what the permission table allows (Foundry
+    rule 1): no switched-off action name, and at step 1 (advice only) no order field at all."""
+    if perms is None:
+        return CHAT_SYSTEM
+    on = perms["allowed"]
+    acts = [a for a, cap in ACTION_CAP.items() if on.get(cap)]
+    text = CHAT_SYSTEM.replace(_SYS_ACTIONS, '"actions": [{"action": "' + "|".join(acts) + '", ...}], '
+                               if acts else "")
+    if perms["step"] == 1 or not (on["skills"] or on["buildings"]):
+        text = text.replace(_SYS_ORDERS, "")
+    return text
+
+
+def advice_lines(rules, state, cap_met=8, cap_armies=6, cap_regions=3):
+    """General advice (his word 2026-11-29 00:35): dump facts the sweep prompt leaves out or
+    shows unreadably. Chat only. Each line fails soft: a missing dump key renders nothing."""
+    out = []
+    dip = state.get("diplomacy")
+    if isinstance(dip, dict):
+        lst = lambda k: dip.get(k) if isinstance(dip.get(k), list) else []
+        war, allies = set(lst("at_war_with")), lst("allies")
+        met = [k for k in lst("met") if k not in war and k not in allies]
+        more = f" (+{len(met) - cap_met} more)" if len(met) > cap_met else ""
+        out.append("Allies: " + (", ".join(_faction_name(state, k) for k in allies) or "none")
+                   + ". Met, not at war: "
+                   + (", ".join(_faction_name(state, k) for k in met[:cap_met]) or "none")
+                   + more + ".")
+    up = state.get("upkeep")
+    if isinstance(up, (int, float)):
+        ex = state.get("expenditure")
+        out.append(f"Faction upkeep {int(up)} a turn"
+                   + (f", total expenditure {int(ex)}" if isinstance(ex, (int, float)) else "")
+                   + ".")
+    stats = ((rules or {}).get("units") or {}).get("stats") or {}
+    armies = [a for a in (state.get("armies") or []) if isinstance(a, dict)]
+    if armies:
+        out.append("Army units:")
+        for a in armies[:cap_armies]:
+            counts, unnamed = {}, 0
+            for k in a.get("units") or []:
+                n = (stats.get(k) or {}).get("name")
+                if n:
+                    counts[n] = counts.get(n, 0) + 1
+                else:
+                    unnamed += 1  # never a raw key: it would leak into his reply
+            parts = [f"{n} x{c}" for n, c in counts.items()] + (
+                [f"+{unnamed} unnamed"] if unnamed else [])
+            name = a.get("name_display") or a.get("name") or "unknown lord"
+            mil = "[militia] " if a.get("is_armed_citizenry") else ""
+            out.append(f"- {mil}{name}: {', '.join(parts) or 'no units'}")
+        if len(armies) > cap_armies:
+            out.append(f"  +{len(armies) - cap_armies} more armies")
+    provs = state.get("provinces") if isinstance(state.get("provinces"), dict) else {}
+    regs = [r for r in (state.get("regions") or []) if isinstance(r, dict)
+            and (isinstance(r.get("public_order"), (int, float)) or r.get("under_siege"))]
+    regs.sort(key=lambda r: (not r.get("under_siege"),
+                             r.get("public_order") if isinstance(r.get("public_order"),
+                                                                 (int, float)) else 99))
+    bits = []
+    for r in regs[:cap_regions]:
+        tags = ["under siege"] if r.get("under_siege") else []
+        if isinstance(r.get("public_order"), (int, float)):
+            tags.append(f"control {int(r['public_order'])}")
+        cor = (provs.get(r.get("province")) or {}).get("value")
+        if isinstance(cor, (int, float)) and cor >= 50:
+            tags.append(f"corruption {int(cor)}")
+        bits.append(f"{_region_name(rules, r.get('region'))} ({', '.join(tags)})")
+    if bits:
+        out.append("Weakest regions: " + "; ".join(bits) + ".")
+    if not out:
+        return []
+    return ["\nFOR ADVICE (facts from the game; anything not listed here is unknown to you):"] + out
+
+
+_ACTION_ENUMS = None  # {"regions", "armies", "techs", "stances"} from the last chat prompt, for the schemas
+
+
+def _tax_now(region):
+    """The dump's tax_exempt (11-29 repack) as a prompt suffix; nothing when absent."""
+    v = region.get("tax_exempt")
+    return (" (exempt now)" if v else " (taxed now)") if isinstance(v, bool) else ""
+
+
+def action_lines(rules, state, prefs=None):
+    """The ACTIONS block of the chat prompt: each action group's targets when its box is on,
+    one line naming the switched-off ones otherwise. Also records the enums the strict
+    schemas offer (set here, not in chat(), so the eval's prompt path gets them too)."""
+    global _ACTION_ENUMS
+    regions, armies = _action_offer(state)
+    cur_tech, techs, techs_complete = _tech_offer(state)
+    oks = {q: _army_stances(a) for q, a in armies.items()}
+    union = [x for x in ARMY_STANCES if any(x in (ok or ()) for ok in oks.values())]
+    _ACTION_ENUMS = {"regions": sorted(regions), "armies": sorted(armies),
+                     # None = the schema keeps today's plain string / all eight stances
+                     "techs": sorted(set(techs) | ({cur_tech} if cur_tech else set()))
+                     if techs_complete and techs else None,
+                     "stances": union if oks and all(ok is not None for ok in oks.values()) and union else None}
+    caps = permissions(prefs)["allowed"]
+    cheats = []
+    if caps["cheats"]:  # the switch off: no cheat text and no cheat enums at all
+        co = _cheat_offer(state)
+        _ACTION_ENUMS.update(cheat_regions=sorted({r for r, _k in co["build"]}), war_factions=co["war"],
+                             confed_factions=co["confed"])
+        cheats = cheat_lines(rules, state)
+    if not any(caps[k] for k in ACTION_CAPS):
+        return cheats  # nothing else to offer (build_prompt's off line names the off types)
+    out = ["", "ACTIONS you can order in \"actions\" (only on a request; each checked in the game):"]
+    if caps["taxes"]:
+        out.append('- set_tax_exempt {"region": key, "exempt": true|false} (exempt = no tax in that '
+                   "region's whole province): " + "; ".join(
+                       f"{_region_name(rules, k)} = {k}" + _tax_now(regions[k])
+                       for k in sorted(regions)))
+    if caps["research"] and techs is None:
+        out.append('- start_research {"tech": key, "confirm": false}: you do not see the tech tree, '
+                   "so only with a technology key he gives you; set confirm true only when told "
+                   "below he is waiting to say yes and he said yes.")
+    elif caps["research"]:
+        now = f" Researching now: {cur_tech}." if cur_tech else " Nothing is being researched now."
+        avail = ("; ".join(f"{nm} = {k}" if nm else k for k, nm in techs.items())
+                 or "nothing can be researched now")
+        more = " (the first 40; others exist, a key he gives you may still work)" if not techs_complete else ""
+        out.append('- start_research {"tech": key, "confirm": false}: can be researched now' + more
+                   + ": " + avail + "." + now + " Set confirm true only when told below he is "
+                   "waiting to say yes and he said yes.")
+    if caps["stances"]:
+        out.append('- set_army_stance {"army": cqi, "stance": one of ' + ", ".join(ARMY_STANCES)
+                   + "}: " + "; ".join(f"{a.get('name_display') or 'army'} = {q} (now "
+                                       f"{_stance_name(a.get('stance'))}"
+                                       + ("" if oks[q] is None else
+                                          "; can take " + (", ".join(oks[q]) or "none now"))
+                                       + ")" for q, a in sorted(armies.items())))
+    return out + cheats
+
+
+_SCHEMA_PERMS = None  # permissions() of the last chat prompt, for the schemas (None = every type)
+
+
+def build_chat_prompt(rules, state, message, history=(), journal=(), prefs=None):
+    global _SCHEMA_PERMS
+    _SCHEMA_PERMS = permissions(prefs or default_prefs())
+    prompt, ups = build_prompt(rules, state, journal, prefs)
+    prompt += "\n".join([""] + advice_lines(rules, state) + action_lines(rules, state, prefs))
     if history:
         # Alfred was single-shot until now: he could not follow up on his own last answer.
         # Prior turns go in before the current message so "and the other thing?" resolves.
         prompt += "\n\nCONVERSATION SO FAR (oldest first):\n" + "\n".join(
             f"Player: {t.get('you','')}\nYou: {t.get('alfred','')}" for t in history)
+    if (prefs or {}).get("cheats") is not True and _CHEAT_ASK_RE.search(message or ""):
+        prompt += "\n\n" + CHEATS_OFF_LINE
     prompt += "\n\nPLAYER MESSAGE:\n" + message
     return prompt, ups
+
+
+# 11-30 paid test: with cheats off nothing names them, so "turn cheats on" got "I can only act
+# within the game's rules" and "give me gold" got "the game gives no way to create it". The line
+# is added only when his message looks like a cheat ask, and is worded so a false match is harmless.
+_ASK = r"^\W*(?:alfred\W+)?(?:(?:please|just|can you|could you|now)\s+)*"
+# Narrow on purpose (an income ask like "which building would give me the most gold" must not match):
+# the word cheat anywhere; an imperative gold grant; forced peace; an imperative confederate; an imperative instant finish.
+_CHEAT_ASK_RE = re.compile(r"cheat|" + _ASK + r"(?:give|add|grant)\b.{0,20}\bgold\b|\bfree gold\b|\bforce\b.{0,12}\bpeace\b|"
+                           + _ASK + r"(?:force\s+)?confederat|" + _ASK + r"(?:finish|complete)\b.{0,40}\b(?:build\w*|construction)\b"
+                           r".{0,30}\b(?:now|instantly|immediately|at once|right away|this turn)\b", re.I)
+CHEATS_OFF_LINE = ("If he is asking for a cheat (free gold, a forced peace or confederation, an instant build): "
+                   "cheats are off in this campaign, so order nothing for it and say the Cheats switch is on "
+                   "this campaign's Settings page in the Alfred app; it cannot be turned on from chat.")
 
 
 # ------------------------------------------------------------------- B7: preferences
@@ -3567,11 +4772,27 @@ CAPABILITIES = {
                   "recoverable: gold and a build slot"),
     "skills": ("spend lord and hero skill points",
                "recoverable: one skill point"),
+    # Typed actions, first batch (his word 2026-11-29 00:38/00:41; catalogue
+    # docs/plans/2026-11-29-action-catalogue.md). Built but NOT yet seen in his game, so they
+    # default OFF and no MCT checkbox exists for them (that is a repack); he turns one on by
+    # asking Alfred in chat, which goes through apply_model_prefs on a request only.
+    "taxes": ("set a province tax exempt or taxed",
+              "recoverable: flip it back"),
+    "research": ("start technology research",
+                 "recoverable, but switching may lose progress (unmeasured)"),
+    "stances": ("set an army's stance",
+                "recoverable: change it back next turn"),
+    # 11-30 settings contract: the switch exists and saves now; the diplomacy orders themselves
+    # are a later box, so with it on nothing is offered yet (no action type exists).
+    "diplomacy": ("send diplomacy orders",
+                  "not recoverable: a war declared or a treaty broken stays"),
 }
+CORE_CAPS = ("buildings", "skills")   # owner-witnessed, default ON, on the MCT page
+ACTION_CAPS = ("taxes", "research", "stances")
 
-# Both default ON: they are what Alfred already does, and this change must not silently take
-# away working behaviour. Turning one OFF is the new power.
-CAP_DEFAULTS = {k: True for k in CAPABILITIES}
+# Buildings and skills default ON: they are what Alfred already does, and this change must
+# not silently take away working behaviour. The unmeasured actions default OFF.
+CAP_DEFAULTS = {k: k in CORE_CAPS for k in CAPABILITIES}
 
 
 def clamp_caps(got):
@@ -3587,8 +4808,74 @@ def clamp_caps(got):
     return out
 
 
-CAP_PHRASE = re.compile(
-    r"\b(enable|disable|turn on|turn off|allow|stop)\b[^.]{0,30}?\b(buildings?|skills?)\b")
+# ---------------------------------------------------------------- 11-30 settings: dial and switches
+#
+# His word 2026-11-30 15:45 "Confirmed, build it" (contract docs/plans/2026-11-30-settings-
+# build-contract.md) and 15:14 "build the toggles well like how its done in foundry". Every
+# switch below is an order-type permission, read through ONE table (permissions()) by the
+# prompt, the schemas, validate(), validate_actions(), the hold for "You confirm" and the
+# turn sweep, so no path re-derives it.
+AUTONOMY_STEPS = {1: "Advice only", 2: "You confirm", 3: "When asked",
+                  4: "A little each turn", 5: "Full each turn"}
+AUTONOMY_DEFAULT = 3
+AUTONOMY_SMALL_SHARE = 0.25  # step 4: share of the gold above the reserve spent per turn (his figure)
+DIPLOMACY_ORDERS = ("war", "peace", "trade", "nap", "alliance")
+ORDER_NAMES = {"buildings": "building orders", "skills": "skill spending", "taxes": "tax exemption",
+               "research": "research", "stances": "army stance"}  # the order types that exist today
+
+
+def clamp_autonomy(v):
+    """1..5; junk (a bool, a string, a float) reads as the default step."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 5 else AUTONOMY_DEFAULT
+
+
+def clamp_diplomacy(got):
+    out = dict.fromkeys(DIPLOMACY_ORDERS, True)
+    if isinstance(got, dict):
+        for k in DIPLOMACY_ORDERS:
+            if k in got:
+                out[k] = bool(got[k])
+    return out
+
+
+def permissions(prefs):
+    """THE permission table: which order types are allowed now, from the capabilities, the
+    diplomacy orders, the cheats switch and the dial. Every path reads this, never the raw
+    prefs. Diplomacy with no order ticked counts as off; step 1 allows nothing; step 2 holds
+    every order for his yes; steps 4 and 5 let the turn sweep spend (never diplomacy or cheats)."""
+    prefs = prefs if isinstance(prefs, dict) else {}
+    caps = clamp_caps(prefs.get("capabilities"))
+    dip = clamp_diplomacy(prefs.get("diplomacy_orders"))
+    step = clamp_autonomy(prefs.get("autonomy"))
+    allowed = {k: caps[k] for k in CAPABILITIES}
+    allowed["diplomacy"] = caps["diplomacy"] and any(dip.values())
+    allowed["cheats"] = prefs.get("cheats") is True
+    if step == 1:
+        allowed = dict.fromkeys(allowed, False)
+    return {"step": step, "allowed": allowed,
+            "diplomacy_orders": {k: allowed["diplomacy"] and v for k, v in dip.items()},
+            "hold": step == 2,
+            "sweep_share": {4: AUTONOMY_SMALL_SHARE, 5: 1.0}.get(step),
+            "sweep_types": [k for k, v in allowed.items() if v and k not in ("diplomacy", "cheats")]}
+
+
+def off_line(perms):
+    """The one short line naming what is off (Foundry rule 4), or "" when nothing is.
+    Only order types that exist today are named: diplomacy and cheats have no action yet,
+    and naming cheats in every prompt is the opposite of "nothing cheat-like anywhere"."""
+    if perms["step"] == 1:
+        return ("Advice only in this campaign (his setting): order nothing. If he asks for an order, "
+                "say Alfred is set to advice only and he can change that in Alfred's settings or by "
+                "telling you to. If he tells you to change it, set autonomy in prefs; any order then "
+                "needs a new message from him.")
+    off = [ORDER_NAMES[k] for k in ORDER_NAMES if not perms["allowed"][k]]
+    out = []
+    if off:  # bare list: what to say about it lives once in CHAT_SYSTEM
+        out.append("Off in this campaign: " + ", ".join(off) + ".")
+    if perms["hold"]:
+        out.append("He confirms every order in this campaign: your orders are held and shown to him "
+                   "as a yes or no question, so say what you would do and that it waits for his yes.")
+    return " ".join(out)
 
 
 # ---------------------------------------------------------------- tone (was: the TARS sliders)
@@ -3619,79 +4906,21 @@ STANCES = {
     "balanced": "No stated preference; judge each option on its merits.",
 }
 
-# Exact phrases the daemon recognises. Deterministic Python, never the model's reading of
-# what was meant — the whole point is that the stored value cannot be argued into existence.
-STANCE_PHRASES = {
-    "prefer economy": "economy", "focus economy": "economy", "economy first": "economy",
-    "prefer military": "military", "focus military": "military",
-    "military first": "military",
-    "hold cash": "hold", "stop spending": "hold", "save money": "hold",
-    "no preference": "balanced", "balanced": "balanced",
-}
 
-# A question mark, a leading WH/aux word, or a "worth it"-shaped phrase anywhere. WIDENED
-# 2026-09-16 (real-Gemini replay, box 13 item 0): the old leading list was just
-# what/which/who/when/why/how plus a few exact multi-word phrases, so mark-less phrasings
-# like "is the elven workshop worth it" and "whats my public order like" — neither starting
-# with a listed word nor carrying a "?" — fell all the way through to `allow_commands` reading
-# their act marker ("build"/"buy" is never IN these two messages, but the single-legal-option
-# and purpose-narrowing shortcuts don't require one) and spent real gold on a pure question.
-# Bare leading aux words (is/are/do/does/did/can/could/should/would/will/shall) now count too
-# — they used to be deliberately excluded because "do it"/"go ahead" collide with them, which
-# is what _QUESTION_OVERRIDE_RE below exists to carve back out.
-_QUESTION_RE = re.compile(
-    r"\?|^\s*(what's|whats|what|which|who's|whos|who|when|where|why|how's|hows|how|"
-    r"is|are|am|was|were|do|does|did|can|could|should|would|will|shall|any|"
-    r"tell\s+me|explain|show\s+me)\b"
-    r"|\b(worth\s+it|worth\s+building|good\s+idea|any\s+point)\b", re.I)
-
-# A message that LOOKS like it starts with a question word but is actually a direct order or
-# confirmation — "do it", "do that", "do the second", "do 2", "do both", "go for it". Matched
-# against the WHOLE (normalized) message only, so a question that merely contains one of these
-# words ("do you think I should do it eventually?") never slips past the question rule.
-_QUESTION_OVERRIDE_RE = re.compile(
-    r"^(?:do\s+(?:it|that|both|the\s+(?:first|second|third|fourth|fifth|\d+)|\d+)"
-    r"|go\s+for\s+it)\s*[.!]?$", re.I)
-
-
-def _is_question(message):
-    low = " ".join((message or "").lower().split()).strip(" .!")
-    # box 13 follow-up, item 1: "do it now"/"just do it"/"ok do it"/"go for it pls" are the
-    # SAME override, just wrapped in a pleasantry the un-stripped match couldn't see through.
-    if _QUESTION_OVERRIDE_RE.match(_strip_confirm_wrapper(low)):
-        return False
-    return bool(_QUESTION_RE.search(low))
-
-
-# Words that mean "do it", as opposed to "tell me about it". See allow_commands.
-ACT_MARKERS = (
-    "build", "upgrade", "construct", "spend", "buy", "queue",
-    # "level" ALONE is a topic word: "is that a good level of income" is a question, and it
-    # granted permission to act until 2026-09-01. Only the instruction forms remain.
-    "level up", "level him", "level her", "level them",
-    "skill up", "spec", "put points", "assign",
-    "do it", "go ahead", "make it so", "handle it", "sort it", "take care of it",
-    "act", "execute", "proceed",
-)
-
-# Bare confirmations, matched as WHOLE WORDS. MEASURED 2026-09-01 01:19: Alfred proposed a
-# building and ended with "say go and I'll queue it"; the owner replied "yes"; the model
-# emitted the command — and this gate DROPPED it, because "yes" and "go" were in neither
-# list. A gate that refuses the answer to the question the assistant just asked is broken,
-# not safe. Whole-word so "yesterday" and "going" do not count.
-# NOT "do" or "please": "what should i do" and "tell me please" are questions, and this
-# list must not turn a question into an authorisation. "do it" is already in ACT_MARKERS.
-ACT_CONFIRMATIONS = ("yes", "yep", "yeah", "yup", "go", "ok", "okay", "sure", "confirm", "y")
+def default_prefs():
+    return {"stance": "balanced", "reserve_floor": RESERVE_FLOOR_MIN,
+            "capabilities": dict(CAP_DEFAULTS), "autonomy": AUTONOMY_DEFAULT,
+            "diplomacy_orders": clamp_diplomacy(None), "cheats": False}
 
 
 def load_prefs(cid):
-    """Preferences for one campaign. Fails soft, and refuses to serve another campaign's."""
-    out = {"stance": "balanced", "reserve_floor": RESERVE_FLOOR_MIN,
-                       "capabilities": dict(CAP_DEFAULTS)}
+    """Preferences for one campaign. Fails soft, and refuses to serve another campaign's.
+    An old file (no autonomy, diplomacy or cheats keys) reads as the defaults for those."""
+    out = default_prefs()
     if cid is None:
         return out
     try:
-        with open(PREFS) as f:
+        with open(PREFS, encoding="utf-8", errors="replace") as f:
             blob = json.load(f)
         got = blob.get(cid) if isinstance(blob, dict) else None
     except Exception:
@@ -3705,6 +4934,9 @@ def load_prefs(cid):
         # prefs.json nor a dumped settings blob any more — the key loads fine and is simply
         # ignored (alfred-20260917-no-sliders-strip-bloat).
         out["capabilities"] = clamp_caps(got.get("capabilities"))
+        out["autonomy"] = clamp_autonomy(got.get("autonomy"))
+        out["diplomacy_orders"] = clamp_diplomacy(got.get("diplomacy_orders"))
+        out["cheats"] = got.get("cheats") is True
         rf = got.get("reserve_floor")
         # RAISE-ONLY, enforced on read as well as on write: a hand-edited file must not be
         # able to lower the floor either.
@@ -3717,68 +4949,75 @@ def save_prefs(cid, prefs):
     if cid is None:
         return
     try:
-        try:
-            with open(PREFS) as f:
-                blob = json.load(f)
-        except Exception:
-            blob = {}
-        if not isinstance(blob, dict):
-            blob = {}
-        blob[cid] = prefs
-        os.makedirs(os.path.dirname(PREFS), exist_ok=True)
-        with open(PREFS, "w") as f:
-            json.dump(blob, f)
+        _save_campaign_blob(PREFS, cid, prefs)
     except Exception as e:
         print(f"  (prefs not saved: {e})")
 
 
-def apply_pref_phrases(cid, message, prefs):
-    """Recognise an exact preference instruction in the player's own words and store it.
+def save_prefs_from_page(cid, changes):
+    """The settings page's save (contract: save_prefs_fn). Validates and clamps: unknown keys
+    ignored, reserve at least RESERVE_FLOOR_MIN, autonomy 1..5, cheats turn on only with
+    cheats_confirmed, an unknown campaign rejected. -> (ok, plain-words message)."""
+    known = (set(_read_object(PREFS)) | set(_read_object(JOURNAL)) | set(_read_object(CHAT_HISTORY))
+             | {campaign_id(read_state())})
+    if not isinstance(cid, str) or not cid or cid not in known:
+        return False, "That campaign is not known to Alfred."
+    if not isinstance(changes, dict):
+        return False, "Nothing to save."
+    prefs, said, cheat_note = load_prefs(cid), [], ""
 
-    Returns (prefs, note) — note is plain text for the reply so a stored preference is never
-    silent. Python does the recognition: the model is never asked what the player meant, so
-    it cannot be talked into storing something the player did not say."""
-    low = " ".join((message or "").lower().split())
-    new, note = dict(prefs), None
-    for phrase, stance in STANCE_PHRASES.items():
-        if phrase in low:
-            new["stance"] = stance
-            note = f"Noted: {STANCES[stance]}"
-            break
-    # 1-7 digits, not 3-7: "set the floor to 0" is exactly the instruction that must be
-    # recognised and REFUSED out loud, and a 3-digit minimum silently ignored it instead.
-    m = re.search(r"(?:reserve|floor|keep\s+(?:the\s+)?(?:floor|reserve))\D{0,20}?(\d{1,7})",
-                  low)
-    if m:
-        want = int(m.group(1))
-        if want > new["reserve_floor"]:
-            new["reserve_floor"] = want
-            note = ((note + " ") if note else "") + f"Reserve floor raised to {want}."
-        elif want < RESERVE_FLOOR_MIN:
-            note = ((note + " ") if note else "") + (
-                f"I can raise the reserve floor but not lower it below "
-                f"{RESERVE_FLOOR_MIN} — leaving it at {new['reserve_floor']}.")
-    # No sliders left to recognise from chat (alfred-20260917-no-sliders-strip-bloat).
+    def _int(v):
+        if isinstance(v, bool):
+            return None
+        try:
+            return int(str(v).replace(",", "").strip()) if isinstance(v, (str, int, float)) else None
+        except ValueError:
+            return None
 
-    # THE CAPABILITY CHECKBOXES. Same deterministic treatment, and deliberately narrow: the
-    # MCT page is the real surface for these, this exists so he can say it in the chat window
-    # without opening a menu mid-turn.
-    cp = dict(clamp_caps(new.get("capabilities")))
-    changed = []
-    for m in CAP_PHRASE.finditer(low):
-        verb, what = m.group(1), m.group(2).rstrip("s")
-        key = "buildings" if what == "building" else "skills"
-        on = verb in ("enable", "turn on", "allow")
-        if cp.get(key) != on:
-            cp[key] = on
-            changed.append(f"{key} {'on' if on else 'off'}")
-    if changed:
-        new["capabilities"] = cp
-        note = ((note + " ") if note else "") + "Capabilities: " + ", ".join(changed) + "."
-
-    if note:
-        save_prefs(cid, new)
-    return new, note
+    def _on(v):
+        return v is True or str(v).strip().lower() in ("on", "1", "true", "yes")
+    if "reserve_floor" in changes:
+        rf = _int(changes["reserve_floor"])
+        if rf is not None:
+            prefs["reserve_floor"] = max(rf, RESERVE_FLOOR_MIN)
+            said.append(f"reserve {prefs['reserve_floor']}")
+    if changes.get("stance") in STANCES:
+        prefs["stance"] = changes["stance"]
+        said.append(f"priority {changes['stance']}")
+    if "autonomy" in changes:
+        a = _int(changes["autonomy"])
+        if a is not None:
+            prefs["autonomy"] = min(5, max(1, a))
+            said.append(f"autonomy {prefs['autonomy']}")
+    if isinstance(changes.get("capabilities"), dict):
+        cur = clamp_caps(prefs.get("capabilities"))
+        for k in CAPABILITIES:
+            if k in changes["capabilities"]:
+                cur[k] = _on(changes["capabilities"][k])
+        prefs["capabilities"] = cur
+        said.append("order types")
+    if isinstance(changes.get("diplomacy_orders"), dict):
+        cur = clamp_diplomacy(prefs.get("diplomacy_orders"))
+        for k in DIPLOMACY_ORDERS:
+            if k in changes["diplomacy_orders"]:
+                cur[k] = _on(changes["diplomacy_orders"][k])
+        prefs["diplomacy_orders"] = cur
+        said.append("diplomacy orders")
+    if "cheats" in changes:
+        want = _on(changes["cheats"])
+        if not want:
+            prefs["cheats"] = False
+        elif _on(changes.get("cheats_confirmed")):
+            prefs["cheats"] = True
+        # on without the confirm: unchanged (off stays off, on stays on)
+        if want and not prefs["cheats"]:
+            cheat_note = "Cheats stay off until you confirm them on the Settings page."
+        else:
+            said.append("cheats " + ("on" if prefs["cheats"] else "off"))
+    if not said:
+        return True, cheat_note or "Nothing changed."
+    save_prefs(cid, prefs)
+    return True, "Saved: " + ", ".join(said) + "." + (" " + cheat_note if cheat_note else "")
 
 
 def apply_dumped_settings(cid, state, prefs):
@@ -3824,7 +5063,9 @@ def apply_dumped_settings(cid, state, prefs):
             save_prefs(cid, out)
         return out, None
     save_prefs(cid, out)
-    return out, "From the menu: " + ", ".join(changed) + "."
+    names = {"buildings": "building orders", "skills": "skill spending"}
+    plain = ", ".join(f"{names.get(c.split()[0], c.split()[0])} {c.split()[1]}" for c in changed)
+    return out, f"Noted: {plain}, as set on the Alfred page of the Mod Configuration Tool."
 
 
 def effective_floor(state, prefs):
@@ -3835,154 +5076,6 @@ def effective_floor(state, prefs):
     if isinstance(dumped, int):
         floors.append(dumped)
     return max(floors)
-
-
-def affordable(ups, state, prefs):
-    """The subset of `ups` chat() may actually OFFER or auto-issue this turn — same floor
-    validate() enforces (effective_floor). Bounce fix, 2026-09-17
-    (alfred-20260917-faction-rules-affordability, box 16): build_prompt's own render only
-    trims the province/UPGRADE/NEW catalog text; chat()'s numbered pick list (_offer_note)
-    and its single-candidate auto-issue path both still worked off the UNFILTERED `ups` —
-    so a 2500g option on a 1500g budget was still numbered "1) ..." and told to the model
-    verbatim, and a lone unaffordable candidate was auto-issued with only validate() left to
-    catch it. Callers use this result ONLY for what to present/issue; `ups`/`legal` handed to
-    validate()/_find_option stays the full, unfiltered set, so a NAMED pick of a legal-but-
-    over-budget option still gets the real reserve-floor reason via the existing FALSE_CLAIM
-    re-ask instead of a silent "not enumerated" drop."""
-    floor = effective_floor(state, prefs)
-    budget = (state.get("treasury") or 0) - floor
-    return [u for u in ups if u["cost"] <= budget]
-
-
-# Words that REVERSE an instruction. Without these the gate reads a refusal as permission.
-# What ENDS a refusal: a sentence break, or a word that explicitly turns to the alternative.
-# A comma is NOT here — "don't spend, buy the farm" reads as one refusal to most people.
-CLAUSE_BREAK = r"(?:[.;!?]|\b(?:but|instead|however|rather|then)\b)"
-
-NEGATORS = ("dont", "don t", "do not", "never", "no", "not", "stop", "avoid", "without",
-            "rather not", "hold off", "leave it")
-
-
-def _acts_unnegated(low):
-    """Is there an act marker that is NOT under a negation?
-
-    MEASURED 2026-09-01: the old test was `any(m in low for m in ACT_MARKERS)` — a plain
-    SUBSTRING match with no negation handling — and it returned True for all of:
-        "i don't want to build anything"      (a refusal read as permission)
-        "no, don't spend anything"            (same)
-        "please do not buy the port"          (same)
-        "which character should get points"   ("act" is inside "char-act-er")
-    So the gate whose entire job is to stop Alfred acting unasked was granting permission on
-    sentences telling him NOT to act. Three things fix it:
-
-      1. WORD BOUNDARIES, so "act" does not match inside "character".
-      2. NEGATION, checked per OCCURRENCE rather than per message: "don't build the farm,
-         build the barracks" must still act, because a message may refuse one thing and order
-         another.
-      3. A NEGATOR BINDS TO THE NEAREST FOLLOWING MARKER and cannot reach past one. A plain
-         four-word window could not express both cases above at once — "don't" sits three
-         words before "build" in the first and four before the second "build" in the third,
-         so any fixed window got one of them wrong. Stopping the lookback at the previous
-         marker is what actually separates them.
-
-    Conservative by design: when every marker is negated this returns False, and the worst
-    that costs is Alfred answering instead of spending, which this gate's docstring already
-    accepts. It can still only ever SUBTRACT.
-
-    DIRECT BINDING NARROWED (2026-09-16, coordinator follow-up item 4, real-Gemini pass 3):
-    "no gold left, build the farm" did not act — the old 4-word lookback found "no" three
-    words back and read it as refusing "build", when "no" is really a determiner on "gold"
-    ("no gold left"), not a refusal at all. A negator now binds a marker DIRECTLY only when
-    it is the LAST negator before the marker in its clause AND nothing — a comma, "so", or
-    more than 3 words — sits between the negator and the marker. "no gold left, build the
-    farm" now acts (the comma breaks "no"'s reach); "no, build the farm" now acts too (the
-    comma right after "no" reads as rejecting something else, same as "no, the second one"
-    elsewhere reads as an affirmed pick, not a refusal); "dont build the farm" still doesn't
-    (nothing breaks the binding). Clause-scoped PROPAGATION — a negation carrying forward to
-    a LATER, un-preceded marker in the same clause ("don't build the farm, build the
-    barracks") — is separate and unchanged; only the direct-binding half of the check is
-    narrowed."""
-    low = low.replace("'", "").replace("’", "")  # once, so "don't" matches the "dont" negator
-    neg = "|".join(n.replace(" ", r"\s+") for n in NEGATORS)
-    hits = []
-    for m in ACT_MARKERS:
-        pat = re.escape(m).replace(r"\ ", r"\s+")
-        hits += [(h.start(), h.end()) for h in re.finditer(r"\b" + pat + r"\b", low)]
-    hits.sort()
-    prev_end, prev_negated = 0, False
-    for i, (st, en) in enumerate(hits):
-        lo = max(prev_end, st - 40)
-        # A clause break also ENDS the lookback, not just the carried refusal. Otherwise the
-        # window reads "no farm; upgrade the port" as a refusal to upgrade, because "no" is
-        # two words back across the semicolon. Same rule, applied consistently: a refusal
-        # does not survive its own clause.
-        brk = [m.end() for m in re.finditer(CLAUSE_BREAK, low[:st])]
-        if brk:
-            lo = max(lo, brk[-1])
-        seg = low[lo:st]
-        # DIRECT CHECK: the CLOSEST negator to this marker within its clause, binding only
-        # if nothing separates it from the marker — a comma, "so", or more than 3 words.
-        neg_hits = list(re.finditer(r"\b(" + neg + r")\b", seg))
-        negated = False
-        if neg_hits:
-            between = seg[neg_hits[-1].end():]
-            if ("," not in between and not re.search(r"\bso\b", between)
-                    and len(between.split()) <= 3):
-                negated = True
-        # NEGATION SCOPES TO THE CLAUSE (propagation, separate from the direct check above).
-        # A four-word lookback alone let the second verb of a conjoined refusal walk free —
-        # "don't build or upgrade anything" negated `build` and acted on `upgrade`. Chaining
-        # across bare conjunctions fixed that pair but not "never build or recruit or spend",
-        # because `recruit` is not a marker and broke the chain. Rather than keep adding words
-        # to a pattern — which is writing a parser badly — the refusal simply RUNS UNTIL A
-        # CLAUSE ENDS, and a comma is NOT a clause break for this half of the check.
-        #
-        # DELIBERATE CONSEQUENCE, stated rather than discovered: "don't build the farm, build
-        # the barracks" no longer acts. A comma is not a clause boundary here, so the whole
-        # sentence reads as a refusal and Alfred answers instead of spending. That is the
-        # failure this gate's docstring already accepts, and the owner recovers by saying
-        # "build the barracks" — three words. The reverse error spends his gold.
-        if prev_negated and not re.search(CLAUSE_BREAK, low[prev_end:st]):
-            negated = True
-        if not negated:
-            return True
-        prev_negated = True
-        prev_end = en
-    return False
-
-
-def allow_commands(message):
-    """Did the player actually ask Alfred to DO something, for the BUILDINGS path (chat()'s
-    skill path has its own separate act-gate and is unaffected by this function)?
-
-    This rule existed only inside CHAT_SYSTEM — a sentence in a prompt, which a stored
-    preference or a persuasive message could argue against. It is a Python gate now, and it
-    can only ever SUBTRACT commands: a sweep is inherently an instruction to act and is not
-    routed through here, so the worst this does is make Alfred answer instead of spending.
-
-    A QUESTION IS NEVER AN ORDER, full stop (2026-09-16 ruling, alfred-20260916-question-
-    never-acts, owner verbatim: "Just answer. No a question is a question. Remove authority
-    slider for now") — not via a bare act-marker substring landing inside it ("what should i
-    build next?" contains "build"), not via a bare confirmation word landing inside it
-    ("should i go with the plaza?" contains "go"), and not via anything else: there used to
-    be an authority slider whose high band treated a recommendation-question as standing
-    permission to act; it is gone, along with that exception. A question about buildings
-    always gets an answer (and, when it names or narrows to a legal option, an offer to act
-    on it — see chat()'s numbered-options path), never a command on its own.
-
-    Otherwise: an explicit instruction ("build the barracks", "do it") or a bare confirmation
-    ("yes", "go") acts; anything else does not. The invariant holds regardless: this never
-    CREATES a command, it only decides whether to keep ones the model already produced, and
-    validate() still refuses anything illegal, unaffordable, below the reserve floor, or in
-    an unchecked capability.
-    """
-    if _is_question(message):
-        return False
-    low = " ".join((message or "").lower().split())
-    if _acts_unnegated(low):
-        return True
-    words = set(re.findall(r"[a-z']+", low))
-    return any(c in words for c in ACT_CONFIRMATIONS)
 
 
 # ---------------------------------------------------------------- B6: campaign journal
@@ -4010,7 +5103,7 @@ def load_journal(cid):
     if cid is None:
         return []
     try:
-        with open(JOURNAL) as f:
+        with open(JOURNAL, encoding="utf-8", errors="replace") as f:
             blob = json.load(f)
     except Exception:
         return []
@@ -4024,17 +5117,7 @@ def save_journal(cid, rows):
     if cid is None:
         return
     try:
-        try:
-            with open(JOURNAL) as f:
-                blob = json.load(f)
-        except Exception:
-            blob = {}
-        if not isinstance(blob, dict):
-            blob = {}
-        blob[cid] = rows[-JOURNAL_KEEP:]
-        os.makedirs(os.path.dirname(JOURNAL), exist_ok=True)
-        with open(JOURNAL, "w") as f:
-            json.dump(blob, f)
+        _save_campaign_blob(JOURNAL, cid, rows[-JOURNAL_KEEP:])
     except Exception as e:
         print(f"  (journal not saved: {e})")
 
@@ -4138,7 +5221,330 @@ def delta_lines(state, prior):
     return lines[:6]
 
 
-def journal_record(cid, state, cmds=()):
+ORDERS_KEEP = 60  # order rows kept per turn for the home page
+
+
+def _split_label(label, kind=None):
+    """"Plaza in Lothern" -> ("Lothern", "Plaza"); "Battle Howl for Emil" -> ("Emil", "Battle
+    Howl"); "research x" -> ("", "research x"). The page shows place, then what. The separator
+    follows the kind's own label shape (_cmd_label)."""
+    sep = {"building": " in ", "tax": " in ", "skill": " for ", "stance": " for "}.get(kind)
+    if sep and sep in label:
+        what, place = label.rsplit(sep, 1)
+        return place, what
+    return "", label
+
+
+def _look(state, c):
+    """What the next state dump must show for this order to count as done ("checked": "dump"),
+    or None when the dump carries no field that can tell (the row then ends unconfirmed
+    unless the game's own read-back said ok). Fields read from src/lua/aigen.lua's dump:
+    slot building/constructing, regions[].tax_exempt, research.current, armies[].stance,
+    characters[].skills (a has_skill list with no level: proves a FIRST point only)."""
+    k = c.get("kind")
+    if k == "building":
+        return {"building": c.get("building")}
+    if k == "tax":
+        return {"exempt": bool(c.get("exempt"))}
+    if k == "research":
+        return {"tech": c.get("tech")}
+    if k == "stance":
+        return {"army": c.get("army"), "stance": STANCE_PREFIX + str(c.get("stance") or "").upper()}
+    if k == "skill":
+        ch = next((x for x in (state.get("characters") or []) if isinstance(x, dict)
+                   and x.get("cqi") == c.get("cqi")), None)
+        had = ch.get("skills") if isinstance(ch, dict) else None
+        if isinstance(had, list) and c.get("skill") not in had:
+            return {"skill": c.get("skill")}
+    return None  # a skill level-up, cheats: no dump field for it
+
+
+def order_rows(rules, state, cmds, results, dropped=()):
+    """Journal rows for the home page and the order log: every order sent with the game's
+    answer, and every order the hard checks refused. status: done / refused / pending /
+    unconfirmed (only settle_orders writes unconfirmed); why is plain words. at = epoch
+    seconds when sent, auto = sent by the automatic turn run, checked = "game" when the
+    game's read-back confirmed it ("dump" is written later by settle_orders)."""
+    rows, now = [], round(time.time(), 3)  # sub-second: a dump counts only if written after the send
+    for c in cmds:
+        st, why = results.get(c.get("id"), (None, ""))
+        why = why or ""
+        checked = None
+        if st in ("ok", "already"):
+            status, words, checked = "done", "", "game"
+        elif st == "refused" and why.startswith("needs_confirm"):
+            status, words = "pending", "Needs your yes"
+        elif st == "refused":
+            status, words = "refused", _refusal_words(why)
+        elif st == "unconfirmed":
+            status, words = "pending", ""  # the next dump takes the second look (settle_orders)
+        else:
+            status, words = "pending", ""
+        place, what = _split_label(_cmd_label(rules, state, c), c.get("kind"))
+        rows.append({"id": c.get("id"), "kind": c.get("kind"), "place": place, "what": what,
+                     "status": status, "why": words, "cost": c.get("cost"), "turns": c.get("turns"),
+                     "region": c.get("region"), "slot_idx": c.get("slot_idx"), "cqi": c.get("cqi"),
+                     "at": now, "auto": bool(c.get("auto")), "checked": checked, "look": _look(state, c)})
+    for d in dropped:
+        if d.get("reason") == "order already sent this turn":
+            continue  # the first copy is already on the list
+        place, what = _split_label(str(d.get("label") or ""), d.get("kind"))
+        rows.append({"id": None, "kind": d.get("kind"), "place": place, "what": what,
+                     "status": "refused", "why": d.get("reason") or "", "at": now, "auto": False,
+                     "checked": None})
+    return rows
+
+
+def held_rows(rules, state, cmds):
+    """Dial step 2 (and every cheat): held for his yes, nothing sent. One row each so the log
+    shows it; no id and no slot or lord, so Before End Turn does not treat it as in flight."""
+    rows = order_rows(rules, state, cmds, {})
+    for r in rows:
+        r.update({"id": None, "status": "pending", "why": "Needs your yes", "held": True,
+                  "region": None, "slot_idx": None, "cqi": None, "look": None})
+    return rows
+
+
+def _merge_orders(carried, new):
+    """Same-turn merge: a row with the same id is replaced (its answer came in), an id-less
+    refusal is kept once."""
+    out = list(carried)
+    for row in new:
+        i = next((n for n, r in enumerate(out) if row.get("id") and r.get("id") == row.get("id")), None)
+        if i is not None:
+            out[i] = row
+        elif row.get("id") or not any(r.get("id") is None and (r.get("place"), r.get("what"), r.get("why"))
+                                       == (row.get("place"), row.get("what"), row.get("why")) for r in out):
+            out.append(row)
+    return out[-ORDERS_KEEP:]
+
+
+def journal_settle(cid, answers):
+    """A late game answer ({id: (status, why)} or {id: (status, why, checked)}) updates the
+    pending order row it belongs to. Writes only when something changed. A settled row is
+    marked told=False so the next chat reply names it once."""
+    if cid is None or not answers:
+        return
+    rows, changed = load_journal(cid), False
+    for r in rows:
+        for o in r.get("orders") or []:
+            if isinstance(o, dict) and o.get("id") in answers and o.get("status") == "pending":
+                ans = answers[o["id"]]
+                o["status"], o["why"] = ans[0], ans[1]
+                if len(ans) > 2:
+                    o["checked"] = ans[2]
+                o["told"] = False
+                changed = True
+    if changed:
+        save_journal(cid, rows)
+
+
+def _dump_shows(state, row):
+    """True when the state dump shows the order's effect, False when it shows otherwise, None
+    when it cannot tell (no look for this type, or the field is missing from the dump)."""
+    look = row.get("look")
+    if not isinstance(look, dict) or not isinstance(state, dict):
+        return None
+    if "building" in look:
+        for r in state.get("regions") or []:
+            if isinstance(r, dict) and r.get("region") == row.get("region"):
+                for sl in r.get("slots") or []:
+                    if isinstance(sl, dict) and sl.get("idx") == row.get("slot_idx"):
+                        # ponytail: the dump says a slot is building, not WHAT is building. An order
+                        # is never sent into a slot already under construction (options, validate
+                        # and the chunk's pre-check all skip one), so "building after the order" is
+                        # read as the order. Ceiling: the player queueing something else in that slot
+                        # before the game answers reads as done. Exact match needs the mod to dump
+                        # the key under construction (TASKS.md 11-30 17:40).
+                        return bool(sl.get("constructing")) or sl.get("building") == look["building"]
+        return None
+    if "exempt" in look:
+        for r in state.get("regions") or []:
+            if isinstance(r, dict) and r.get("region") == row.get("region"):
+                v = r.get("tax_exempt")
+                return v == look["exempt"] if isinstance(v, bool) else None
+        return None
+    if "tech" in look:
+        cur = (state.get("research") or {}).get("current") if isinstance(state.get("research"), dict) else None
+        return None if cur is None and not isinstance(state.get("research"), dict) else cur == look["tech"]
+    if "stance" in look:
+        for a in state.get("armies") or []:
+            if isinstance(a, dict) and a.get("cqi") == look.get("army"):
+                return a.get("stance") == look["stance"] if a.get("stance") is not None else None
+        return None
+    if "skill" in look:
+        for ch in state.get("characters") or []:
+            if isinstance(ch, dict) and ch.get("cqi") == row.get("cqi"):
+                return look["skill"] in ch["skills"] if isinstance(ch.get("skills"), list) else None
+        return None
+    return None
+
+
+NO_ANSWER = "No answer from the game"
+NOT_SEEN = "The game ran it but its check did not see the change"
+EXPIRED = "Expired: no yes before the turn ended"
+
+
+def settle_orders(cid, state, dump_at=None):
+    """Close the books on pending order rows (contract 2026-11-30 gaps 1-5). Called on every
+    fresh state dump from the main loop, from chat (same thread) and from the sweep; never
+    from dashboard_snapshot. Order matters: the game's own log answer first (it may still run
+    an order on the next turn), then the second look from the dump, then the turn close.
+      log ok/already -> done (checked game); refused -> refused; turn SKIP -> refused
+      dump newer than the send shows the effect -> done (checked dump)
+      the game answered unconfirmed and the dump cannot confirm -> unconfirmed
+      the campaign's turn has moved on -> unconfirmed "No answer from the game", or a held /
+      needs-yes row -> refused "Expired: no yes before the turn ended".
+    A dump only counts when written after the send (`at`, epoch seconds with milliseconds):
+    the dump chat takes before sending must never judge the orders it sends. Returns nothing; settled rows
+    carry told=False for the next reply. Commands-file tags are settled by reconcile_late."""
+    if cid is None or not isinstance(state, dict):
+        return
+    try:
+        reconcile_late(cid, state)
+    except Exception as e:  # the journal close below must still run
+        print(f"  (late settle of the commands file failed: {e})")
+    turn = state.get("turn")
+    if dump_at is None:
+        try:
+            dump_at = os.path.getmtime(STATE) if STATE and os.path.exists(STATE) else None
+        except OSError:
+            dump_at = None
+    rows = load_journal(cid)
+    dropped_asks = _drop_answered_needs_yes(rows)  # before the turn close can call one expired
+    # unconfirmed rows stay open to the game's own answer: an "R ok" logged after the books
+    # closed (the mod still runs an order on the next turn) turns "No answer" into done
+    pend = [(r, o) for r in rows for o in (r.get("orders") or [])
+            if isinstance(o, dict) and (o.get("status") == "pending"
+                                        or (o.get("status") == "unconfirmed" and o.get("id")))]
+    if not pend:
+        if dropped_asks:
+            save_journal(cid, rows)
+        return
+    res, _final = read_results(0, [o["id"] for _r, o in pend if o.get("id")])
+    changed = dropped_asks
+    for r, o in pend:
+        st, why = res.get(o.get("id"), (None, "")) if o.get("id") else (None, "")
+        why = why or ""
+        new = None
+        if st == "refused" and why.startswith("needs_confirm") and o.get("why") != "Needs your yes":
+            o["why"], changed = "Needs your yes", True  # the game's own yes, asked after the wait
+        waiting_yes = o.get("held") or o.get("why") == "Needs your yes"
+        if st in ("ok", "already"):
+            new = ("done", "", "game")
+        elif st == "refused" and not why.startswith("needs_confirm"):
+            new = ("refused", _refusal_words(why), None)
+        elif o.get("status") == "unconfirmed":
+            continue  # only the game's own answer reopens a closed row
+        elif not waiting_yes:
+            at = o.get("at")
+            fresh = (isinstance(dump_at, (int, float)) and isinstance(at, (int, float)) and dump_at > at
+                     and isinstance(turn, int) and turn >= r.get("turn", turn))
+            shown = _dump_shows(state, o) if fresh else None
+            if shown:
+                new = ("done", "", "dump")
+            elif st == "unconfirmed" and (fresh or o.get("look") is None):
+                new = ("unconfirmed", NOT_SEEN, None)
+        if new is None and isinstance(turn, int) and isinstance(r.get("turn"), int) and turn > r["turn"]:
+            new = ("refused", EXPIRED, None) if waiting_yes else ("unconfirmed", NO_ANSWER, None)
+        if new:
+            # told once in the next reply, only when recent: a first start on an old journal
+            # closes stale rows quietly instead of a burst of old "not confirmed" lines
+            recent = not isinstance(turn, int) or not isinstance(r.get("turn"), int) or r["turn"] >= turn - 1
+            o["status"], o["why"], o["checked"], o["told"] = new[0], new[1], new[2], not recent
+            changed = True
+    changed = _drop_answered_needs_yes(rows) or changed
+    if changed:
+        save_journal(cid, rows)
+
+
+def _drop_answered_needs_yes(rows):
+    """A research the game asked his yes for (pending "Needs your yes") is answered once the
+    same tech runs (a later row done): drop the asking row, or the turn close would call it
+    expired beside the done one. In place; True when something was dropped."""
+    done = {(o.get("look") or {}).get("tech") for r in rows for o in r.get("orders") or []
+            if isinstance(o, dict) and o.get("kind") == "research" and o.get("status") == "done"}
+    done.discard(None)
+    changed = False
+    for r in rows:
+        keep = [o for o in r.get("orders") or [] if not (
+            isinstance(o, dict) and o.get("kind") == "research" and o.get("status") == "pending"
+            and o.get("why") == "Needs your yes" and not o.get("held")
+            and (o.get("look") or {}).get("tech") in done)]
+        if len(keep) != len(r.get("orders") or []):
+            r["orders"], changed = keep, True
+    return changed
+
+
+def close_held_rows(cid, outcome):
+    """His answer to held orders: "yes" removes the held rows (the orders he said yes to are
+    re-validated and journalled with their own ids), "no" -> refused "You said no", anything
+    else -> refused "Not sent: no yes"."""
+    if cid is None:
+        return
+    rows, changed = load_journal(cid), False
+    for r in rows:
+        orders = r.get("orders") or []
+        held = [o for o in orders if isinstance(o, dict) and o.get("held") and o.get("status") == "pending"]
+        if not held:
+            continue
+        changed = True
+        if outcome == "yes":
+            r["orders"] = [o for o in orders if o not in held]
+        else:
+            for o in held:
+                o["status"], o["why"] = "refused", ("You said no" if outcome == "no" else "Not sent: no yes")
+    if changed:
+        save_journal(cid, rows)
+
+
+def _row_label(o):
+    sep = {"building": " in ", "tax": " in ", "skill": " for ", "stance": " for "}.get(o.get("kind"))
+    return f"{o.get('what')}{sep}{o.get('place')}" if sep and o.get("place") else str(o.get("what") or "an order")
+
+
+NO_SIGN = " (the game's state shows no sign of it)"
+
+
+def untold(cid, state=None):
+    """Rows settled since the last reply (told=False): (done labels, unconfirmed labels).
+    Refusals are named by refused_this_turn already. mark_told() once the reply is built.
+    With the state, an unconfirmed row the dump shows did NOT take effect says so in code
+    (11-30 paid test: Sonnet read another build in progress in the same settlement as this one)."""
+    if cid is None:
+        return [], []
+    done, unconf = [], []
+    for r in load_journal(cid):
+        for o in r.get("orders") or []:
+            if isinstance(o, dict) and o.get("told") is False:
+                if o.get("status") == "done":
+                    done.append(_row_label(o))
+                elif o.get("status") == "unconfirmed":
+                    unconf.append(_row_label(o) + (NO_SIGN if _dump_shows(state, o) is False else ""))
+    return done, unconf
+
+
+def mark_told(cid):
+    """Each settled row is told once: called after the reply that named it was built."""
+    if cid is None:
+        return
+    rows, changed = load_journal(cid), False
+    for r in rows:
+        for o in r.get("orders") or []:
+            if isinstance(o, dict) and o.get("told") is False:
+                o["told"], changed = True, True
+    if changed:
+        save_journal(cid, rows)
+
+
+def take_untold(cid):
+    """untold() then mark_told(): (done labels, unconfirmed labels), each shown once."""
+    got = untold(cid)
+    mark_told(cid)
+    return got
+
+
+def journal_record(cid, state, cmds=(), orders=None):
     """Append (or replace) this turn's entry and return the trimmed journal.
 
     TURN REGRESSION TRIMS FORWARD ENTRIES. cm:set_saved_value rolls back with the savegame
@@ -4160,6 +5566,7 @@ def journal_record(cid, state, cmds=()):
     # value using exactly that list.
     same = [r for r in prior if r.get("turn") == turn]
     carried = list(same[-1].get("issued") or []) if same else []
+    carried_orders = list(same[-1].get("orders") or []) if same else []
     rows = [r for r in prior if r.get("turn", 0) < turn]
     # BOX D: recorded for future sweeps to delta against, and to log which render mode
     # THIS sweep got — build_prompt makes its own (identical) call from the journal it's
@@ -4182,6 +5589,7 @@ def journal_record(cid, state, cmds=()):
         "gdp": {r["region"]: r["gdp"] for r in (state.get("regions") or [])
                 if isinstance(r.get("gdp"), (int, float))},
         "issued": _merge_issued(carried, cmds),
+        "orders": _merge_orders(carried_orders, orders or []),
         # BOX B: military/diplomatic situation, same fail-soft shape as gdp above — an
         # older dump without these keys writes 0/[] rather than raising.
         "armies": len(state.get("armies")) if isinstance(state.get("armies"), list) else 0,
@@ -4245,7 +5653,7 @@ def read_state():
     """The last state dump the mod wrote, or None. Used only on error paths that need the
     campaign id without triggering a fresh dump."""
     try:
-        with open(STATE) as f:
+        with open(STATE, encoding="utf-8", errors="replace") as f:
             return json.load(f)
     except Exception:
         return None
@@ -4271,7 +5679,7 @@ def load_history(cid, turn=None):
     if cid is None:
         return []
     try:
-        with open(CHAT_HISTORY) as f:
+        with open(CHAT_HISTORY, encoding="utf-8", errors="replace") as f:
             h = json.load(f)
     except Exception:
         return []
@@ -4295,35 +5703,95 @@ def save_history(cid, history):
     if cid is None:
         return
     try:
-        try:
-            with open(CHAT_HISTORY) as f:
-                blob = json.load(f)
-        except Exception:
-            blob = {}
-        if not isinstance(blob, dict):
-            blob = {}  # a pre-B5 flat list is discarded, not merged: it has no campaign
-        blob[cid] = history[-CHAT_KEEP:]
-        os.makedirs(os.path.dirname(CHAT_HISTORY), exist_ok=True)
-        with open(CHAT_HISTORY, "w") as f:
-            json.dump(blob, f)
+        _save_campaign_blob(CHAT_HISTORY, cid, history[-CHAT_KEEP:])
     except Exception as e:
         print(f"  (history not saved: {e})")
 
 
+def _split_inline_options(text):
+    """A model sometimes runs its numbered offer together on one line ("... 1) A 2) B").
+    When a line carries "1) " and "2) ", break before each "N) " marker so every option gets
+    its own row. A "N) " that closes an open "(" ("... rate 3) Which one?") is not a marker:
+    markers are only read at parenthesis depth 0, and do not count as parens themselves.
+    Anything else is left alone."""
+    out = []
+    for ln in text.splitlines() or [""]:
+        if "1) " in ln and "2) " in ln:
+            parts, start, depth, i = [], 0, 0, 0
+            while i < len(ln):
+                c = ln[i]
+                if (c.isdigit() and ln[i + 1:i + 2] == ")" and ln[i + 2:i + 3].isspace()
+                        and i > 0 and ln[i - 1].isspace() and ln[:i].strip()
+                        and re.match(r"[.):,;\w]", ln[:i].rstrip()[-1])):
+                    if depth == 0:
+                        parts.append(ln[start:i].rstrip())
+                        start = i
+                        i += 2  # the marker's own ")" is not a paren
+                        continue
+                    # depth > 0: this "N)" closes an open "(", handled as a paren below
+                depth = depth + 1 if c == "(" else max(depth - 1, 0) if c == ")" else depth
+                i += 1
+            parts.append(ln[start:])
+            ln = "\n".join(parts)
+        else:
+            ln = _split_dot_rows(ln)
+        out.append(ln)
+    return "\n".join(out)
+
+
+def _split_dot_rows(ln):
+    """"1. A 2. B 3. C" on one line -> one row each. Only a run that starts at 1 and counts up
+    in order, each marker preceded by whitespace and followed by a space, at paren depth 0
+    ("1.5", "v2. " and a lone "1. " never split)."""
+    marks, depth = [], 0
+    for m in re.finditer(r"[()]|(?<=\s)(\d{1,2})\. (?=\S)", ln):
+        if m.group(1) is None:
+            depth = depth + 1 if m.group() == "(" else max(depth - 1, 0)
+        elif depth == 0:
+            marks.append((int(m.group(1)), m.start()))
+    cuts, want = [], 1
+    for n, pos in marks:
+        if n == want:
+            cuts.append(pos)
+            want += 1
+    if len(cuts) < 2:
+        return ln
+    cuts = [c for c in cuts if ln[:c].strip()]
+    parts, start = [], 0
+    for c in cuts:
+        parts.append(ln[start:c].rstrip())
+        start = c
+    parts.append(ln[start:])
+    return "\n".join(parts)
+
+
+ECHO_CAP = 300  # chars of the player's own message shown back in the panel
+
+
 def render_transcript(history):
     """History -> the exact lines the in-game panel renders, one chat_string row per line.
-    Rows do not wrap themselves, so wrapping happens here; embedded newlines are flattened
-    for the same reason (one line out must mean one row in)."""
+    Rows do not wrap themselves, so each LINE of a message is wrapped here and a line break
+    stays a line break (the panel draws one row per line): a numbered offer reads one option
+    per row instead of one run-together paragraph (live 10-15). Continuation rows are
+    indented."""
     import textwrap
     rows = []
     for turn in history[-CHAT_KEEP:]:
         for who, key in (("You", "you"), ("Alfred", "alfred")):
-            msg = " ".join(str(turn.get(key, "")).split())
-            if not msg:
+            text = str(turn.get(key, ""))
+            if key == "you" and len(text) > ECHO_CAP:  # shown capped; the model still gets it all
+                text = text[:ECHO_CAP] + "…"
+            lines = [" ".join(ln.split()) for ln in
+                     _split_inline_options(text).splitlines()]
+            lines = [ln for ln in lines if ln]
+            if not lines:
                 continue
-            wrapped = textwrap.wrap(msg, CHAT_WRAP) or [""]
-            rows.append(f"{who}: {wrapped[0]}")
-            rows.extend("    " + w for w in wrapped[1:])
+            first = True
+            for ln in lines:
+                wrapped = textwrap.wrap(ln, CHAT_WRAP) or [""]
+                rows.append((f"{who}: " if first else "    ") + wrapped[0])
+                first = False
+                rows.extend("    " + w for w in wrapped[1:])
         rows.append("")
     return "\n".join(rows).rstrip("\n")
 
@@ -4353,7 +5821,7 @@ def stamp_legacy_reply():
     exactly one saved campaign's rendered history equals it. Otherwise untouched. Without
     this the new mod draws another campaign's chat at boot (unstamped -> draw, for compat)."""
     try:
-        with open(CHAT_REPLY) as f:
+        with open(CHAT_REPLY, encoding="utf-8", errors="replace") as f:
             text = f.read()
         if not text.endswith("\n"):
             return
@@ -4372,11 +5840,79 @@ def stamp_legacy_reply():
 
 def _read_object(path):
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             value = json.load(f)
     except Exception:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+LOW_CONTROL = -10  # CA's own "act there" line (CHAT_SYSTEM thresholds); the scale runs -100..100
+GAME_PROCESS_PATTERN = os.environ.get("ALFRED_GAME_PROCESS_PATTERN",
+                                      "Total War WARHAMMER III.app/Contents/MacOS")  # tools/lib_game_process.sh
+
+
+def game_running():
+    """True/False on a Mac (same pattern as tools/lib_game_process.sh); None elsewhere: the
+    Windows process name was never measured, so the page shows no Game closed state there."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        return subprocess.run(["pgrep", "-f", GAME_PROCESS_PATTERN], capture_output=True,
+                              timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def needs(state, orders=(), rules=None):
+    """Before End Turn: empty build slots, low control, unspent skill points, in that order.
+    A slot or character with a Queued or Pending order this turn is skipped, so a need never
+    contradicts an order in flight. Losing money is not a need (the budget warnline says it)."""
+    busy_slots = {(o.get("region"), o.get("slot_idx")) for o in orders
+                  if o.get("kind") == "building" and o.get("status") in ("done", "pending")}
+    busy_chars = {o.get("cqi") for o in orders
+                  if o.get("kind") == "skill" and o.get("status") in ("done", "pending")}
+    regions = [r for r in (state.get("regions") or []) if isinstance(r, dict)]
+    out = []
+    for r in regions:
+        slots = r.get("slots") if isinstance(r.get("slots"), list) else []
+        if any(isinstance(x, dict) and x.get("building") == "EMPTY" and not x.get("locked")
+               and (r.get("region"), x.get("idx")) not in busy_slots for x in slots):
+            out.append({"who": _region_name(rules, r.get("region")), "text": "has an empty building slot"})
+    for r in regions:
+        po = r.get("public_order")
+        if isinstance(po, (int, float)) and not isinstance(po, bool) and po < LOW_CONTROL:
+            out.append({"who": _region_name(rules, r.get("region")), "text": "control is low, unrest is close",
+                        "warn": True})
+    for c in (state.get("characters") or []):
+        if not isinstance(c, dict) or c.get("cqi") in busy_chars or _points_unknown(c):
+            continue
+        p = c.get("points")
+        if isinstance(p, int) and not isinstance(p, bool) and p > 0:
+            out.append({"who": c.get("name_display") or c.get("name") or "A lord",
+                        "text": "has a skill point to spend" if p == 1 else f"has {p} skill points to spend"})
+    return out
+
+
+ORDER_LOG_KEYS = ("kind", "place", "what", "status", "why", "cost", "turns", "at", "auto", "checked")
+ORDER_LOG_TURNS = 200  # the journal's own cap
+
+
+def order_log(rows):
+    """Snapshot field `order_log` (contract 2026-11-30): newest turn first, every journal turn
+    with at least one order row, rows in the order sent, contract keys only. Old rows without
+    at/auto/checked read as None/False/None. Read-only: copies, never writes."""
+    out = []
+    for r in reversed(rows if isinstance(rows, list) else []):
+        if not isinstance(r, dict) or not isinstance(r.get("turn"), int):
+            continue
+        orders = [{k: (bool(o.get(k)) if k == "auto" else o.get(k)) for k in ORDER_LOG_KEYS}
+                  for o in (r.get("orders") or []) if isinstance(o, dict)]
+        if orders:
+            out.append({"turn": r["turn"], "orders": orders})
+        if len(out) >= ORDER_LOG_TURNS:
+            break
+    return out
 
 
 def dashboard_snapshot(selected_campaign=None):
@@ -4440,12 +5976,14 @@ def dashboard_snapshot(selected_campaign=None):
             f"and {len(rows)} campaign journal {'entry' if len(rows) == 1 else 'entries'}.",
         ]
         campaigns.append({
-            "id": cid, "label": faction_name, "current": current,
+            "id": cid, "label": faction_name, "name": faction_name, "current": current,
+            "_rows": rows,
             "campaign_name": source.get("campaign_name"), "faction": faction,
             "turn": source.get("turn"), "last_seen": last_seen,
             "treasury": source.get("treasury"), "income": source.get("income"),
             "net_income": source.get("net_income"), "regions": regions, "armies": armies,
             "wars": wars, "prefs": prefs, "history": history, "context": context,
+            **settings_fields(prefs, state if current else None),
         })
     # Two campaigns of one faction (or a re-minted id after reloading a save from before Alfred's
     # first save, kept separate on purpose) must be tellable apart: id tail + latest turn
@@ -4459,13 +5997,60 @@ def dashboard_snapshot(selected_campaign=None):
             row["label"] = f"{row['label']} (…{row['id'][-6:]}, turn {t if t is not None else '?'})"
     campaigns.sort(key=lambda row: (not row["current"], -(row.get("turn") or -1), row["id"]))
     selected = next((row for row in campaigns if row["id"] == selected_campaign), None)
-    if selected is None and campaigns:
-        selected = campaigns[0]
+    if selected is None and campaigns:  # no ?c=: the campaign seen most recently
+        selected = max(campaigns, key=lambda row: (row.get("last_seen") or 0, row["current"]))
+    for row in campaigns:
+        rows = row.pop("_rows")
+        if row is not selected:
+            continue
+        latest = rows[-1] if rows and isinstance(rows[-1], dict) else {}
+        orders = [o for o in (latest.get("orders") or []) if isinstance(o, dict)] \
+            if latest.get("turn") == row.get("turn") else []
+        floor = effective_floor(state if row["current"] else None, row["prefs"])
+        found = needs(state, orders, _RULES_CACHE) if row["current"] and isinstance(state, dict) else None
+        row.update({
+            "orders": orders, "reserve": floor, "order_log": order_log(rows),
+            "spendable": _spendable({"treasury": row.get("treasury")}, floor)
+            if isinstance(row.get("treasury"), (int, float)) else None,
+            # None = unknown (only the campaign in the live dump has slots and characters)
+            "needs": found[:3] if found is not None else None,
+            "needs_more": found[3:] if found is not None else [],
+        })
+    try:
+        old_app = build_gate(_expected_build_id())[0] == "refuse"
+    except Exception:
+        old_app = False
+    if probe is not None and not probe["ok"]:
+        probe["kind"] = _PROBE_KIND
     return {
         "provider": provider, "model": model, "config_error": config_error,
-        "key_saved": _stored_api_key() is not None, "probe": probe,
+         "effort": config.get("effort") if provider else None,
+        "key_saved": _stored_api_key(provider or "gemini") is not None, "probe": probe,
+        "keys_saved": {p: _stored_api_key(p) is not None for p in ("gemini", "anthropic")},
         "campaigns": campaigns, "selected": selected,
+        "game_running": game_running(), "last_error": last_error(), "old_app": old_app,
+        **({"start": "browse"} if selected_campaign is None else {}),
     }
+
+
+# Shown on the page as "Coming soon", never offered. Diplomacy stays here until its treaty-screen
+# clicks are built (his 11-30 16:22 ruling; the buttons are traced with /probe diplo first): a
+# live switch with no order behind it would be a promise.
+COMING_ORDERS = ["recruit", "diplomacy"]
+
+
+def settings_fields(prefs, state=None):
+    """The settings page's per-campaign fields (contract: snapshot fields). game_caps is what
+    the game's own Mod Settings last reported for buildings and skills, None when never."""
+    seen = prefs.get("mct_seen")
+    seen_caps = seen.get("caps") if isinstance(seen, dict) and isinstance(seen.get("caps"), dict) else None
+    return {"autonomy": clamp_autonomy(prefs.get("autonomy")), "stance": prefs.get("stance", "balanced"),
+            "reserve": effective_floor(state, prefs), "cheats": prefs.get("cheats") is True,
+            "caps": clamp_caps(prefs.get("capabilities")),
+            "diplomacy_orders": clamp_diplomacy(prefs.get("diplomacy_orders")),
+            "game_caps": {k: (bool(seen_caps[k]) if seen_caps is not None and k in seen_caps else None)
+                          for k in CORE_CAPS},
+            "coming": list(COMING_ORDERS)}
 
 
 def token_campaign(token):
@@ -4487,51 +6072,6 @@ def parse_chat_request(text):
     if not token:
         return None
     return token, rest
-
-
-def _issued_summary(cmds, rules=None):
-    """Player-facing status line — display names only, never raw keys (2026-09-16). "Issued"
-    means the order was SENT to the game this turn, not that it completed: the mod confirms
-    each command asynchronously (aigen_log.txt), so this line never claims done.
-
-    Nothing-issued no longer gets a line here: the model already says so, in its own words,
-    and a second Python-authored "No orders issued." on top of that was itself the doubled-
-    text bug on a different sentence (chat() now calls this ONLY when cmds is non-empty)."""
-    if not cmds:
-        return ""
-    levels = ((rules or {}).get("buildings") or {}).get("levels") or {}
-    parts = []
-    for c in cmds:
-        if c["kind"] == "skill":
-            parts.append(f"skill {_skill_label(c['skill'])} for cqi {c['cqi']}")
-        elif c["kind"] == "building":
-            bname = (levels.get(c["building"]) or {}).get("name") or c["building"]
-            parts.append(f"building {bname} at {_region_name(rules, c['region'])} "
-                         f"slot {c['slot_idx']}")
-    return "Issued: " + "; ".join(parts) + "."
-
-
-def _narrow_by_target(message, rules, ups):
-    """Advisory narrowing: when the message plainly names a settlement or a building, point
-    the model at the one legal option that matches instead of leaving it to guess among many.
-
-    Never makes anything MORE legal — it only picks a subset of an already-legal `ups` list —
-    so a false match costs nothing worse than a wasted hint; validate() still checks the
-    model's actual output against the full `ups` it was given.
-
-    ponytail: substring matching, not tokenised or fuzzy — good enough for a display name or
-    a settlement mentioned by name; add real matching if short/generic names start colliding."""
-    low = " ".join((message or "").lower().split())
-    if not low or len(ups) <= 1:
-        return ups
-    def mentioned(u):
-        for name in (u.get("name"), u["building"].replace("_", " "),
-                     _region_name(rules, u["region"])):
-            if name and name.lower() in low:
-                return True
-        return False
-    hit = [u for u in ups if mentioned(u)]
-    return hit or ups
 
 
 def _delint_keys(rules, state, text):
@@ -4578,7 +6118,7 @@ def _already_sent(cid, turn, cmds):
     if cid is None or turn is None or not cmds:
         return set()
     try:
-        text = open(COMMANDS).read()
+        text = open(COMMANDS, encoding="utf-8", errors="replace").read()
     except OSError:
         return set()
     # exact turn: "turn = 1" is a prefix of "turn = 12", so a substring test dropped real orders
@@ -4590,7 +6130,7 @@ def _already_sent(cid, turn, cmds):
         if not raw:
             continue
         raw = raw.group(1)
-        if stamp[0] not in raw or not stamp[1].search(raw):
+        if stamp[0] not in raw or not stamp[1].search(raw) or _FAILED_RE.search(raw):
             continue
         for c in cmds:
             key = _cmd_key(c)
@@ -4612,71 +6152,37 @@ def _already_sent(cid, turn, cmds):
     return dup
 
 
-def _building_already_sent(cid, turn, u):
-    return bool(_already_sent(cid, turn, [{"kind": "building", "region": u["region"],
-                                            "slot_idx": u["slot_idx"],
-                                            "building": u["building"]}]))
+_CMD_REGION_RE = re.compile(r'RegionRecordKey == \\+"([^"\\]+)')
+_CMD_SLOT_RE = re.compile(r'BuildingSlotList\.At\((\d+)\)')
+_CMD_BUILDING_RE = re.compile(r'CcoBuildingLevelRecord\\+"\s*,\s*\\+"([^"\\]+)')
 
 
-# A POSITIVE list of first-person/present-tense claims about THIS turn specifically — never
-# a negative "unless it says already/last turn" exclusion. MEASURED (bounce review, real
-# Gemini replay): a negative-exclusion version deleted TRUE past-tense statements like "The
-# order I issued last turn is still building" (no "already" in it, so the old exclusion
-# missed it) and "The barracks was queued earlier and is still under construction" — neither
-# claims anything happened THIS turn, so neither belongs on this list, and a bare "issued"/
-# "queued"/"sent" anywhere in a sentence is not enough to flag it. Only an EXPLICIT this-turn
-# or first-person-present claim matches: "sent/issued/queued this turn", "order (was/has
-# been) sent/issued/queued", "I have sent/issued/queued", or a leading "Issued:"/"Sent:"
-# label (the shape _issued_summary itself uses).
-_COMPLETION_CLAIM_RE = re.compile(
-    r"\b(?:sent|issued|queued)\s+this\s+turn\b"
-    r"|\border\s+(?:was\s+|has\s+been\s+)?(?:sent|issued|queued)\b"
-    r"|\bi\s+have\s+(?:sent|issued|queued)\b"
-    r"|^\s*(?:issued|sent)\s*:",
-    re.I)
-
-
-def _strip_false_completion_claims(reply, cmds, prompt=None):
-    """Contradiction fix (real Gemini replay, "rerun it"): the model wrote "order was sent
-    this turn" while nothing was issued. Nothing was actually sent THIS turn -> any sentence
-    matching _COMPLETION_CLAIM_RE is false and must not reach the player as if it were true.
-    Only fires when cmds is empty; a genuine issue always has its own real summary appended
-    separately, so its own true claim is never touched.
-
-    If stripping would leave a true remainder, that remainder is returned.
-
-    If EVERY sentence is a false this-turn claim (2026-09-16 bounce item 3: the earlier
-    version returned the reply UNCHANGED here, passing the contradiction straight through —
-    "Order was sent this turn." reached the player verbatim), and a `prompt` was given to
-    re-ask against, the model is asked ONCE MORE via _chat_call with a SYSTEM NOTE saying
-    plainly that nothing was sent, and its answer is used (stripped the same way, in case it
-    still slips in a claim). If that retry is unavailable (`prompt` is None — the bare
-    unit-level call this function also supports), the caller keeps the model's ORIGINAL text
-    unchanged (the historical fallback). NEVER RETURNS EMPTY when a retry ran and produced
-    real text (2026-09-16, non-blocking item 4a: an all-false retry used to come back as "",
-    which is worse than a false claim — the player got no reply at all): the retry's text
-    minus its own claim sentences is used, and if THAT strips to nothing too (the retry is
-    all-false as well), the retry's raw text is returned unstripped rather than an empty
-    string."""
-    if cmds or not reply:
-        return reply
-    sentences = re.split(r"(?<=[.!?])\s+", reply.strip())
-    kept = [s for s in sentences if not _COMPLETION_CLAIM_RE.search(s)]
-    if kept:
-        return " ".join(kept).strip()
-    if prompt is None:
-        return reply
-    retry_prompt = (prompt + "\n\nSYSTEM NOTE: no order was sent this turn; answer without "
-                    "claiming one was.")
-    reply2, _decision2, err2 = _chat_call(retry_prompt)
-    if err2 or not reply2:
-        return reply
-    sentences2 = re.split(r"(?<=[.!?])\s+", reply2.strip())
-    kept2 = [s for s in sentences2 if not _COMPLETION_CLAIM_RE.search(s)]
-    # REVERT CHECK (executed): restoring the old `return ""` here whenever kept2 is empty
-    # (the retry itself came back all-false) makes the "re-ask comes back all-false too"
-    # test below fail — it must return reply2 unstripped, never "".
-    return " ".join(kept2).strip() if kept2 else reply2
+def slots_ordered_this_turn(cid, turn):
+    """{(region, slot_idx): {building keys}} for every slot that already holds a building
+    order in COMMANDS for exactly this campaign+turn. Read from the generated Lua like
+    _already_sent does (the rewrite to kind="exec" keeps nothing structured), so it works
+    from the file alone."""
+    if cid is None or turn is None or not isinstance(turn, int):
+        return {}
+    try:
+        text = open(COMMANDS, encoding="utf-8", errors="replace").read()
+    except (OSError, TypeError):
+        return {}
+    stamp = f"campaign = {lua_quote(cid)}"
+    turn_re = re.compile(rf"\bturn = {int(turn)}(?!\d)")
+    out = {}
+    for line in text.splitlines():
+        m = _ENTRY_RE.match(line.strip())
+        if not m:
+            continue
+        raw = m.group(1)
+        if stamp not in raw or not turn_re.search(raw) or _FAILED_RE.search(raw):
+            continue
+        r, sl, b = (_CMD_REGION_RE.search(raw), _CMD_SLOT_RE.search(raw),
+                    _CMD_BUILDING_RE.search(raw))
+        if r and sl and b:
+            out.setdefault((r.group(1), int(sl.group(1))), set()).add(b.group(1))
+    return out
 
 
 def record_turn(cid, history, message, reply, turn=None):
@@ -4711,17 +6217,30 @@ def _cap_reply(text, cap=REPLY_CAP):
     return cut.rstrip() + "..."
 
 
-def _chat_call(prompt):
-    """Ask the model once; return (reply_text, decision_dict, error_text). error_text is set
-    (decision None) only on a transport/shape failure the model itself never got a chance to
-    speak to — those two lines stay Python's, because there is no reply to shape."""
+def _list_of_dicts(v):
+    """The model's list field, untrusted shape: only its dict entries, [] for anything else."""
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+def _chat_call(prompt, ctx=None, on_round=None, system=None):
+    """Ask the model (with lookups when the provider has a tool mode and ctx is given); return
+    (reply_text, decision_dict, error_text). error_text is set (decision None) only on a
+    transport/shape failure the model itself never got a chance to speak to — those two lines
+    stay Python's, because there is no reply to shape. The tool trace is in _LAST_TRACE."""
     print("--- chat prompt ---\n" + prompt + "\n-------------------")
     try:
-        decision = request_decision(CHAT_SYSTEM, prompt)
+        system = system or CHAT_SYSTEM
+        if ctx is None:
+            decision = request_decision(system, prompt)
+        else:
+            decision = request_with_tools(system, prompt, ctx, on_round)[0]
     except SetupError as e:
         return None, None, str(e)  # already the one plain-words sentence; don't re-wrap it
     except (ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
+        provider = _config_provider()
+        note_provider(False, _error_kind(e, provider), provider)
         return None, None, f"couldn't get a reply ({e})."
+    note_provider(True)
     if not isinstance(decision, dict):
         return None, None, f"got a {type(decision).__name__} instead of an answer. Ask again?"
     reply = _cap_reply(str(decision.get("reply", ""))) or "(no reply text)"
@@ -4731,8 +6250,446 @@ def _chat_call(prompt):
 _CHAT_CID = None  # the campaign the last chat() call established (None = none yet this call)
 
 
+def lookup_ctx(rules, state, ups, journal=(), cid=None, prefs=None):
+    """The lookups' snapshot: the prompt's own rules, state and offers. Offers drop slots already
+    ordered this turn (as the prompt does), and skills off means no skill options, so a lookup
+    can never offer what the summary would not."""
+    busy = slots_ordered_this_turn(cid, state.get("turn")) if cid else {}
+    offers = [u for u in ups if (u["region"], u["slot_idx"]) not in busy]
+    levels = (rules.get("buildings") or {}).get("levels") or {}
+    skills_on = permissions(prefs)["allowed"]["skills"] if prefs else True
+    return lookups.Ctx(rules, state, offers, journal, {
+        "region_name": lambda k: _region_name(rules, k),
+        "province_name": lambda k: _province_name(rules, k),
+        "faction_name": lambda k: _faction_name(state, k),
+        "edict_name": lambda k: _edict_name(rules, k),
+        "stance_name": _stance_name,
+        "skill_names": SKILL_NAMES,
+        "skill_label": lambda k, lvl: _skill_label(k, lvl) + _rank_tag(rules, k),
+        "legal_skills": (lambda c: legal_skills(rules, c, state)) if skills_on else (lambda c: []),
+        "fx_text": lambda k: _fx_str({**(levels.get(k) or {}), "building": k}),
+    })
+
+
+def _with_prefetch(prompt, ctx, message):
+    """Prefetch never costs the reply: any failure is logged and the prompt goes out as is."""
+    try:
+        block, tuples, done = lookups.prefetch(ctx, message)
+    except Exception as e:
+        print(f"  (prefetch skipped: {type(e).__name__}: {e})")
+        return prompt, [], []
+    return prompt + block, tuples, [label for _n, label in done]
+
+
+def _k8_fits(started, trace):
+    """K8's retry is a whole model call. On the ~5 s providers it runs only when it still fits
+    the budget (his 2026-11-29 ruling: skip the retry rather than pass the time); the CLI and
+    Ollama paths keep the old always-retry."""
+    try:
+        provider = load_model_config()["provider"]
+    except ValueError:
+        return True
+    if provider not in BUDGETED_PROVIDERS:
+        return True
+    elapsed = time.monotonic() - started
+    est = (trace or {}).get("est", elapsed)
+    return elapsed + est <= lookups.BUDGET_S
+
+
+def _tech_name(rules, key):
+    t = (((rules or {}).get("mechanics") or {}).get("technologies") or {}).get(key) or {}
+    return t.get("name") or key
+
+
+def control_block(rules, state, cmds, dropped, results, looked=(), needs_yes=(), reply="", intent=None, prefs=None,
+                  held=(), unconfirmed=()):
+    """Contract v1 (docs/plans/2026-11-29-chat-harness.md section 6): the @@turn line, one
+    @@ledger line per order, refusal and lookup, and the "> Reply:" line or None. Every
+    fragment goes through lookups.ascii_line (one line, ASCII, no "|", no leading @@ or >)."""
+    a = lookups.ascii_line
+    ledger, done, waiting, asks_yes = [], 0, 0, False
+    for c in cmds:
+        st, why = results.get(c.get("id"), (None, ""))
+        why = why or ""
+        label = a(_cmd_label(rules, state, c) + (" (cheat)" if c.get("kind") in CHEAT_KINDS else ""))
+        if st in ("ok", "already"):
+            done += 1
+            kind = "LEARNED" if c.get("kind") == "skill" else "DONE"  # 11-30 page words: Learned for a skill point
+            ledger.append(f"@@ledger {kind} {label}" + (" | already so" if st == "already" else ""))
+        elif st == "refused" and why.startswith("needs_confirm"):
+            asks_yes = True
+            ledger.append(f"@@ledger NEEDS {label} | replaces the current research")
+        elif st == "refused":
+            ledger.append(f"@@ledger REFUSED {label} | {a(_refusal_words(why), 80)}")
+        else:
+            waiting += 1
+            ledger.append(f"@@ledger WAITING {label} | sent, not confirmed yet")
+    for label in held:  # dial step 2: held for his yes, nothing sent
+        asks_yes = True
+        ledger.append(f"@@ledger NEEDS {a(label)} | waiting for your yes")
+    for d in dropped:
+        ledger.append(f"@@ledger REFUSED {a(d.get('label', 'an order'))} | not sent: {a(d.get('reason', ''), 80)}")
+    # an order from an earlier message the game never confirmed, shown once (take_untold). The
+    # installed panel knows DONE REFUSED WAITING NEEDS LEARNED LOOKUP and no word for it, so
+    # REFUSED (red), never a new kind it cannot draw (contract 2026-11-30 gap 7).
+    for label in unconfirmed:
+        ledger.append(f"@@ledger REFUSED {a(label)} | not confirmed by the game")
+    if not any(c.get("kind") == "research" for c in cmds):  # a yes still owed from an earlier message
+        for r in needs_yes:
+            m = _NEEDS_YES_RE.match(r)
+            asks_yes = True
+            ledger.append(f"@@ledger NEEDS {a('Research ' + _tech_name(rules, m.group(1)) if m else r.split(' (')[0])}"
+                          " | replaces the current research")
+    ledger += [f"@@ledger LOOKUP {a(x)}" for x in looked if a(x)]
+    # 11-30 in-game match (docs/plans/2026-11-30-ingame-chat-match.md, Control lines): title like the
+    # page's band, then budget, Before End Turn and crest lines the 11-30 mod draws (older mods drop them).
+    faction = a(_faction_name(state, state.get("faction", "")), 30) or "Campaign"
+    war = (state.get("diplomacy") or {}).get("at_war_with") if isinstance(state.get("diplomacy"), dict) else None
+    war = [a(_faction_name(state, k), 24) for k in war] if isinstance(war, list) else []
+    war_txt = ("At war with " + war[0] + (f" and {len(war) - 1} more" if len(war) > 1 else "")) if war else "At peace"
+    head = f"@@turn {faction} | Turn {state.get('turn', '?')} | {war_txt}"[:80]
+    extra = []
+    def _int(v):
+        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    treasury, net = _int(state.get("treasury")), _int(state.get("net_income"))
+    if treasury is not None:
+        floor = effective_floor(state, prefs or {})
+        parts = [f"spendable={max(0, treasury - floor)}", f"treasury={treasury}", f"reserve={floor}"]
+        if net is not None:
+            parts.append(f"net={net}")
+        extra.append("@@budget " + " ".join(parts))
+    def _st(c):  # fail closed: only the game's ok/already is done; unconfirmed is still in flight
+        st = results.get(c.get("id"), (None, ""))[0]
+        if st in ("ok", "already"):
+            return "done"
+        if st == "refused":
+            return "refused"
+        return "pending"  # unconfirmed, no answer yet, or a status this code does not know
+    orders = [{"kind": c.get("kind"), "region": c.get("region"), "slot_idx": c.get("slot_idx"), "cqi": c.get("cqi"),
+               "status": _st(c)} for c in cmds]
+    try:
+        for n in needs(state, orders, rules)[:3]:
+            line = a(f"{n.get('who', '')} {n.get('text', '')}".strip(), 31)
+            if line:
+                extra.append(f"@@need {line}")
+    except Exception as e:  # a needs bug must never cost the reply
+        print(f"  needs for the chat panel failed: {e}")
+    if state.get("faction"):
+        extra.append(f"@@crest {webui.crest_index(state.get('faction'))}")
+    reply_line = "> Reply: [Yes] [No]" if asks_yes else None
+    if reply_line is None and str(intent).lower() != "request":
+        # the one obvious quick reply: an offer of exactly two numbered options
+        nums = re.findall(r"(?<!\S)([1-9])\)\s", re.sub(r"\([^()]*\)", "", reply or ""))
+        if nums == ["1", "2"]:
+            reply_line = "> Reply: [1] [2]"
+    return [head] + extra + ledger, reply_line
+
+
+def with_control(transcript, block, reply_line=None):
+    """Control lines on top, the transcript (any line that could pass for a control line
+    indented), then the Reply line last. Never stored: history keeps the plain exchange."""
+    body = [(" " + ln) if ln.startswith(("@@", "> Reply:")) else ln for ln in transcript.split("\n")]
+    return "\n".join(list(block) + body + ([reply_line] if reply_line else []))
+
+
+def _cmd_label(rules, state, c):
+    """Display label for a validated command: "Route Marcher for Tyrion", "Plaza in Lothern"."""
+    if c["kind"] == "skill":
+        chars = {x.get("cqi"): x for x in (state.get("characters") or []) if isinstance(x, dict)}
+        return _skill_cmd_label(chars, c)
+    if c["kind"] in ACTION_CHUNKS:
+        return _action_label(rules, state, c)
+    return _dropped_building_label(rules, c)
+
+
+REFUSAL_WORDS = {
+    "mp": "Alfred does not act in multiplayer", "not_your_turn": "it is not your turn",
+    "no_object": "the game could not find it", "no_province_manager": "the game could not find that province",
+    "researched": "already researched", "cannot_research": "the game will not allow that research now",
+    "cannot_activate": "that army cannot take that stance now", "button_missing": "the stance button was not found",
+    "button_inactive": "the stance button is greyed out", "selection_unconfirmed": "the army could not be selected",
+    "select_failed": "the army could not be selected", "toggle_failed": "the game rejected the click",
+    "start_failed": "the game rejected the click", "click_failed": "the game rejected the click",
+    "unreadable": "the game's current setting could not be read",
+    "cheat_failed": "the game rejected the cheat", "not_constructing": "nothing is building in that slot now",
+    "gone": "that faction is already gone", "other_culture": "that faction is not of your culture",
+    "turn_moved": "The turn had moved on",
+}
+
+
+def _selected(result):
+    """True when a stance chunk got past Select(false): ok, unconfirmed, or a refusal raised
+    after it (the codes below). Refusals before it (mp, turn, no army, cannot_activate) and a
+    still-waiting order never claim his selection moved."""
+    st, why = result
+    return st in ("ok", "unconfirmed") or (st == "refused" and (why or "").split(" ", 1)[0] in (
+        "selection_unconfirmed", "button_missing", "button_inactive", "click_failed"))
+
+
+def _refusal_words(why):
+    """Plain words for a chunk's refusal code ("cannot_activate False" -> words); free-text
+    reasons (the build and skill chunks) pass through."""
+    code = (why or "").split(" ", 1)[0]
+    return REFUSAL_WORDS.get(code) or why or "the game said no"
+
+
+def _outcome_line(cmds, dropped, rules, state, results=None):
+    """The one Python-authored sentence in a chat reply: what really went to the game and what
+    did not, and why (alfred-20261022-softcut-overrides item 3). Built from the validated
+    commands and the drop list only, so it cannot claim anything that was not sent. Never the
+    "Order sent this turn. Issued: building X at Y slot N" shape (alfred-20261016-fix-live-bugs)."""
+    out, results = [], results or {}
+    groups = {"ok": [], "cheat": [], "already": [], "confirm": [], "refused": [], "unconfirmed": [], None: []}
+    for c in cmds:
+        st, why = results.get(c.get("id"), (None, ""))
+        st = st if st in groups else None
+        label = _cmd_label(rules, state, c)
+        if c.get("kind") in CHEAT_KINDS and st != "ok":
+            label += " (cheat)"
+        if st == "ok" and c.get("kind") in CHEAT_KINDS:
+            groups["cheat"].append(label)
+        elif st == "refused" and why.startswith("needs_confirm"):
+            groups["confirm"].append(f"{label} (it would replace the current research, "
+                                     f"{why.partition('current=')[2].strip() or 'unknown'})")
+        elif st == "refused":
+            groups[st].append(f"{label} ({_refusal_words(why)})")
+        else:
+            groups[st].append(label)
+    # plan 2026-11-29 item 1: say what the GAME said, never "sent" for a refused order
+    for st, head in (("ok", "Done in the game: "), ("cheat", "Done in the game (cheat): "),
+                     ("already", "Already so in the game: "),
+                     ("confirm", "Needs your yes: "), ("refused", "The game refused it: "),
+                     ("unconfirmed", "Sent, not confirmed yet: "),
+                     (None, "Sent, waiting for the game: ")):
+        if groups[st]:
+            out.append(head + "; ".join(groups[st]) + ".")
+    if any(c.get("kind") == "stance" and _selected(results.get(c.get("id"), (None, "")))
+           for c in cmds):  # catalogue rule 3: say the click route moved his selection
+        out.append("To press the stance button I selected that army, so your selection moved.")
+    if dropped:
+        out.append("Not sent: " + "; ".join(f"{d['label']} ({d['reason']})" for d in dropped) + ".")
+    # alfred-20261022-always-outcome: every reply says what reached the game, even nothing.
+    return " ".join(out) or "Nothing sent to the game."
+
+
+def apply_model_prefs(cid, got, prefs):
+    """The model's structured "prefs" field, clamped in code: the floor never below
+    RESERVE_FLOOR_MIN, stance only from STANCES, capabilities through clamp_caps. Anything
+    else is ignored. Returns (prefs, note); the note states plainly what changed."""
+    if not isinstance(got, dict):
+        return prefs, ""
+    new, said = dict(prefs), []
+    rf = got.get("reserve_floor")
+    if (isinstance(rf, (int, float)) and not isinstance(rf, bool)
+            and max(int(rf), RESERVE_FLOOR_MIN) != prefs.get("reserve_floor")):
+        new["reserve_floor"] = max(int(rf), RESERVE_FLOOR_MIN)
+        said.append(f"reserve floor {new['reserve_floor']}")
+    # 11-30 rerun: asked for 500, the model said "setting it to 500" and the clamp stayed silent.
+    floor_note = (f" The reserve floor cannot go below {RESERVE_FLOOR_MIN}, so it is {new['reserve_floor']}."
+                  if isinstance(rf, (int, float)) and not isinstance(rf, bool) and int(rf) < RESERVE_FLOOR_MIN else "")
+    if got.get("stance") in STANCES and got["stance"] != prefs.get("stance"):
+        new["stance"] = got["stance"]
+        said.append(f"stance {got['stance']}")
+    caps = got.get("capabilities")
+    if isinstance(caps, dict):
+        cur = clamp_caps(new.get("capabilities"))
+        for k in CAPABILITIES:
+            if k in COMING_ORDERS:  # 11-30 paid test: "turn diplomacy on" saved it and promised treaty orders
+                continue
+            if isinstance(caps.get(k), bool) and caps[k] != cur[k]:
+                cur[k] = caps[k]
+                said.append(f"{k} {'on' if caps[k] else 'off'}")
+        new["capabilities"] = cur
+    # 11-30: the dial and the diplomacy orders by chat too; cheats never (the page, with his confirm)
+    a = got.get("autonomy")
+    if isinstance(a, int) and not isinstance(a, bool) and 1 <= a <= 5 and a != clamp_autonomy(prefs.get("autonomy")):
+        new["autonomy"] = a
+        said.append(f"autonomy {a} ({AUTONOMY_STEPS[a]})")
+    dip = got.get("diplomacy_orders")
+    if isinstance(dip, dict) and "diplomacy" not in COMING_ORDERS:
+        cur = clamp_diplomacy(new.get("diplomacy_orders"))
+        for k in DIPLOMACY_ORDERS:
+            if isinstance(dip.get(k), bool) and dip[k] != cur[k]:
+                cur[k] = dip[k]
+                said.append(f"diplomacy {k} {'on' if dip[k] else 'off'}")
+        new["diplomacy_orders"] = cur
+    if not said:
+        return prefs, floor_note.strip()
+    save_prefs(cid, new)
+    return new, "Settings: " + ", ".join(said) + "." + floor_note
+
+
+def _spendable(state, floor):
+    """Gold above the reserve floor, computed in code so the model never does the sum
+    (11-28 live: 5727 against 1500 refused as 'keep safely above the floor')."""
+    try:
+        return max(0, int(state.get("treasury", 0)) - int(floor))
+    except (TypeError, ValueError):
+        return 0
+
+
+NEEDS_YES = "(needs your yes:"
+_NEEDS_YES_RE = re.compile(r"^research (\S+) \(needs your yes:")
+
+
+def _fail_note(rules, state, c, why):
+    return _note_from(_cmd_label(rules, state, c), why)
+
+
+def _note_from(label, why):
+    """The note mark_failed keeps on a refused entry (named in the next prompt), for the
+    in-wait and the late (reconcile_late) path alike. A needs_confirm research is not a
+    refusal: it is held for his yes, in its own wording."""
+    why = why or ""
+    if why.startswith("needs_confirm"):
+        return (f"{label} {NEEDS_YES} it would replace the current research "
+                f"{why.partition('current=')[2].strip() or 'unknown'})")
+    return f"{label} ({_refusal_words(why)})"
+
+
+def _clear_needs_yes(cid, techs):
+    """His yes is single-use: once a research runs (ok or already), drop the fail note of its
+    earlier needs-yes entries, so they stop feeding `confirmable` and the waiting line."""
+    if cid is None or not techs:
+        return
+    stamp = f"campaign = {lua_quote(cid)}"
+    keep, changed = [], False
+    for _tok, raw in _read_existing_commands():
+        m = _FAIL_NOTE_RE.search(raw)
+        if m and stamp in raw and any(_unquote(m.group(1)).startswith(f"research {t} {NEEDS_YES}")
+                                      for t in techs):
+            raw = raw.replace(", fail = " + m.group(1), "")
+            changed = True
+        keep.append(raw)
+    if changed:
+        _emit_commands(keep)
+
+
+# ---------------------------------------------------------------- dial step 2: held orders
+# "You confirm" (11-30 contract item 3): every order the model proposes is held here, shown as
+# a Yes/No quick reply, and runs only on his yes in the next message, through the same
+# validate path. One hold per campaign; a new message that is not a yes drops it; a new turn
+# expires it. Generalises the research needs-yes (that one is the game asking; this is him).
+def _beside_prefs(name):
+    """Daemon state files live beside PREFS, resolved at call time, so a test that points PREFS
+    at a temp dir never reads or writes his live files."""
+    return os.path.join(os.path.dirname(PREFS), name)
+
+
+YES_WORDS = {"yes", "y", "yes please", "yep", "yeah", "do it", "go ahead", "ok", "okay", "sure", "confirm"}
+NO_WORDS = {"no", "n", "nope", "no thanks", "cancel", "dont", "don't"}
+
+
+def _plain_answer(message):
+    return " ".join(re.sub(r"[^a-z' ]", " ", (message or "").lower()).split())
+
+
+def load_held(cid, turn):
+    """The held orders for this campaign and turn, or None (none, or a past turn's: expired)."""
+    got = _read_object(_beside_prefs("held_orders.json")).get(cid) if cid else None
+    if isinstance(got, dict) and got.get("turn") == turn and isinstance(got.get("decision"), dict):
+        return got
+    return None
+
+
+def save_held(cid, turn, decision, labels):
+    if cid is None:
+        return
+    try:
+        _save_campaign_blob(_beside_prefs("held_orders.json"), cid, {"turn": turn, "decision": decision, "labels": labels}
+                            if decision else None)
+    except Exception as e:
+        print(f"  (held orders not saved: {e})")
+
+
+def _as_decision(cmds):
+    """Validated commands back into the model's answer shape, so a yes re-runs validate()."""
+    out = {"intent": "request", "skills": [], "buildings": [], "actions": []}
+    for c in cmds:
+        k = c.get("kind")
+        if k == "skill":
+            out["skills"].append({"cqi": c["cqi"], "skill": c["skill"], "why": c.get("why", "")})
+        elif k == "building":
+            out["buildings"].append({"region": c["region"], "slot_idx": c["slot_idx"],
+                                     "building": c["building"], "why": c.get("why", "")})
+        elif k == "tax":
+            out["actions"].append({"action": "set_tax_exempt", "region": c["region"], "exempt": c["exempt"],
+                                   "why": c.get("why", "")})
+        elif k == "research":
+            out["actions"].append({"action": "start_research", "tech": c["tech"], "confirm": False,
+                                   "why": c.get("why", "")})
+        elif k == "stance":
+            out["actions"].append({"action": "set_army_stance", "army": c["army"], "stance": c["stance"],
+                                   "why": c.get("why", "")})
+        elif k in CHEAT_KINDS:
+            name = next(a for a, kk in CHEAT_KIND.items() if kk == k)
+            out["actions"].append({"action": name, "why": c.get("why", ""),
+                                   **{f: c[f] for f in ("amount", "region", "slot_idx", "faction") if f in c}})
+    return out
+
+
+def _send_orders(rules, state, cid, turn, cmds, dropped):
+    """Write validated commands, wait for the game's verdict, keep the notes, journal them.
+    One path for chat and the turn sweep. -> results {id: (status, why)}."""
+    results = {}
+    if cmds:  # don't clobber a sweep's not-yet-executed commands with an empty write
+        offset = _log_size()  # before the write: only lines after it can be about these orders
+        write_commands(skill_cmds_as_exec(cmds), cid, turn)
+        # plan 2026-11-29 item 1: the outcome line reports what the game said, not what was written
+        results = wait_for_results(offset, [c["id"] for c in cmds])
+        notes = {c["id"]: _fail_note(rules, state, c, results[c["id"]][1])
+                 for c in cmds if results.get(c["id"], ("",))[0] == "refused"}
+        if notes:
+            mark_failed(notes)
+        _clear_needs_yes(cid, [c["tech"] for c in cmds if c.get("kind") == "research"
+                               and results.get(c["id"], ("",))[0] in ("ok", "already")])
+        waiting = {c["id"]: (_cmd_label(rules, state, c),
+                             (c["region"], c["slot_idx"]) if c.get("kind") == "building" else None)
+                   for c in cmds if results.get(c["id"], (None,))[0] in ("unconfirmed", None)}
+        if waiting:
+            mark_pending(waiting)
+        if any(c.get("kind") in CHEAT_KINDS for c in cmds):
+            drop_spent_cheats()
+    # journalled on every path, so his page shows chat and automatic orders alike; an order
+    # the game refused was never issued.
+    journal_record(cid, state, [c for c in cmds if results.get(c["id"], ("",))[0] != "refused"],
+                   order_rows(rules, state, cmds, results, dropped))
+    if cid is not None and any(c.get("kind") == "research" for c in cmds):
+        rows = load_journal(cid)
+        if _drop_answered_needs_yes(rows):
+            save_journal(cid, rows)
+    return results
+
+
+def _dedupe_sent(rules, state, cid, turn, cmds, dropped):
+    """K3: DEDUPE against what THIS campaign+turn already sent (seven copies of one building
+    once landed in one turn). Actions are idempotent in the chunk, so they skip this."""
+    if not cmds:
+        return cmds
+    dup_keys = _already_sent(cid, turn, cmds)
+    for c in cmds:
+        if _cmd_key(c) in dup_keys:
+            print(f"  DROP {c['kind']} (already sent this turn): {c.get('skill') or c.get('building')}")
+            dropped.append({"kind": c["kind"], "label": _cmd_label(rules, state, c),
+                            "reason": "order already sent this turn"})
+    return [c for c in cmds if _cmd_key(c) not in dup_keys]
+
+
+def _intent_gate(decision):
+    """Orders and settings only when the model read the message as a request. A missing or
+    unknown label counts as not a request: no order goes out on a guess."""
+    if str(decision.get("intent", "")).strip().lower() == "request":  # Claude may recase enums
+        return decision
+    if decision.get("skills") or decision.get("buildings") or decision.get("prefs") or decision.get("actions"):
+        print(f"intent gate: {decision.get('intent')!r}, orders and settings dropped")
+    return {**decision, "skills": [], "buildings": [], "actions": [], "prefs": None}
+
+
 def chat(rules, message, token=None):
-    global _PENDING_PURPOSE, _PENDING_OPTIONS, _CHAT_CID
+    """The model decides (alfred-20261022-model-decides): it sees every legal option as a fact
+    and answers with a reply plus any orders. Python only checks orders are real and legal
+    (validate), writes them, and appends the true outcome."""
+    global _CHAT_CID
     print(f"chat: {message!r}")
     _CHAT_CID = None
     # B5: state FIRST. History is keyed by campaign and the campaign id only exists in the
@@ -4741,472 +6698,180 @@ def chat(rules, message, token=None):
     cid = campaign_id(state)
     _CHAT_CID = cid
     if cid is None:
-        # Visible, not silent: the installed pack predates B5, so there is no campaign to
-        # key memory to and Alfred answers this turn with no recall. Better said out loud
-        # than discovered by the owner asking a follow-up and getting a blank stare.
         print("  (no campaign id in the state dump — pre-B5 pack; memory is OFF this turn)")
     # Audit #2: the message was typed in the campaign named by the token. If the game now
-    # shows another one, do not act on it or remember it (answer is stamped for the loaded
-    # campaign so that campaign's window draws it). Old mod / old tokens: no prefix, unchanged.
+    # shows another one, do not act on it or remember it.
     history = load_history(cid, state.get("turn") if isinstance(state, dict) else None)
     sent_from = token_campaign(token)
     if cid is not None and sent_from is not None and sent_from != cid:
         print("  chat refused: typed in another campaign")
-        # shown inside the loaded campaign's scrollback, NOT saved ("records nothing")
         return render_transcript(history + [{
             "you": message,
             "alfred": "That message was sent from a different campaign; send it again here."}])
     if state is None:
-        # No prompt can be built without a live state dump, so there is no model to ask —
-        # this one line stays Python's, unlike the guardrail refusals below.
         return record_turn(cid, history, message,
                            "couldn't reach the campaign — is the game running?")
     turn = state.get("turn")
-    prefs, _mct_note = apply_dumped_settings(cid, state, load_prefs(cid))
-    prefs, pref_note = apply_pref_phrases(cid, message, prefs)
-    if _mct_note:
-        pref_note = ((pref_note + " ") if pref_note else "") + _mct_note
-    labels, recruitment = purpose_labels(), recruitment_policy()
-    intent = chat_prompt_intent(message)
-    purpose, problem = requested_purpose(message, labels, recruitment, rules)
-    if intent == "skills":
-        purpose, problem = None, None
-    if intent != "skills" and purpose is None and problem is None:
-        purpose = pending_purpose(cid, turn, message)
-    elif intent != "skills":
-        # A named new request replaces a pending one; it cannot accidentally confirm it.
-        _PENDING_PURPOSE = None
-    may_act = allow_commands(message)
+    if message.strip() == PROBE_CMD:  # Probe 0: read-only chunk, no model call
+        write_commands(skill_cmds_as_exec([probe_order(state)]), cid, turn)
+        return record_turn(cid, history, message, "Probe sent; results go to the log.", turn)
+    panel = " ".join(message.lower().split())
+    if panel in (f"{PROBE_CMD} {k}" for k in UI_PROBES):  # panel probes: read-only, no model call
+        kind = panel.split()[1]
+        write_commands(skill_cmds_as_exec([ui_probe_order(kind)]), cid, turn)
+        return record_turn(cid, history, message, f"{UI_PROBES[kind]['why'].capitalize()} sent; results go "
+                           "to the log. If the panel was closed, the log says so in one line.", turn)
+    prefs, mct_note = apply_dumped_settings(cid, state, load_prefs(cid))
+    perms = permissions(prefs)
     journal = load_journal(cid)
-    is_q = _is_question(message)
-
-    # `note` is a SYSTEM NOTE line appended to the prompt — never player-facing text on its
-    # own. The model reads it and explains in its own words (CHAT_SYSTEM says so); Python
-    # never hands the player a sentence it wrote itself for a gate result (2026-09-16 ruling:
-    # "loosen it" — purpose/legality/reserve/capability gates stay exactly as strong, only the
-    # conversation flow and reply source change).
-    note = None
-    building_only = False
-    act_now = may_act
-    ups = ()
-
-    # PICK FROM A LIST ALFRED JUST OFFERED — checked before anything else, since a bare "2"
-    # or "the second one" carries no purpose word and no narrowable name of its own; it only
-    # means anything against the exact list _offer_note remembered THIS campaign+turn.
-    offered = pending_options(cid, turn)
-    pick_idx = _parse_pick(message, offered) if offered else None
-    pick_number = _extract_pick_number(message) if offered else None
-
-    # CANCEL/UNDO — checked before EVERYTHING else, including any offer note, so it always
-    # wins (real-Gemini pass 3, finding #1: "cancel that" fell through to a silent re-list
-    # because the old check only fired when something was sent THIS exact turn; a cancel
-    # request about an earlier turn's order got no acknowledgement at all). The wrapper can
-    # never cancel a sent order regardless of which turn it went out on, so this is
-    # unconditional on `_CANCEL_RE` alone.
-    if _CANCEL_RE.search(message or ""):
-        building_only = True
-        prompt, ups = build_chat_prompt(rules, state, message, history, journal, prefs,
-                                        "buildings")
-        lc = last_candidate(cid, turn)
-        if lc and _building_already_sent(cid, turn, lc):
-            note = (f"he seems to be asking to cancel or undo {_dropped_building_label(rules, lc)} "
-                    f"(slot {lc['slot_idx']}), sent this turn — this system "
-                    "cannot cancel or undo a sent order from here; tell him plainly, and "
-                    "that he can cancel it himself from that settlement's build queue "
-                    "in-game")
-        else:
-            note = ("he seems to be asking to cancel or undo an order — this system cannot "
-                    "cancel or undo anything already sent to the game, whichever turn it "
-                    "went out on; tell him plainly, and that he can cancel it himself from "
-                    "the relevant settlement's build queue in-game")
-        act_now = False
-    # BARE STATE-METRIC QUERIES ("treasury", "upkeep percent", "corruption level") —
-    # real-Gemini pass 3, finding #4: these fell through to a building re-list (intent="both"
-    # for words outside chat_prompt_intent's small status set) instead of stating the real
-    # number. Gated on `not may_act` (an order mentioning a metric word never lands here) AND
-    # `purpose is None and problem is None`: "income"/"growth"/"money"/"public order"/
-    # "control" are ALSO purpose words (requested_purpose(), above) with their own pending-
-    # ask/confirm machinery — MEASURED (test_offline_runner_stays_runtime_only broke) that
-    # intercepting them here instead, ahead of the purpose branch below, silently ate that
-    # flow (a bare "growth" never reached remember_purpose(), so the confirming "go ahead"
-    # had nothing pending to confirm). Left running through the existing, tested purpose path
-    # for those overlapping words; only the metric words with no purpose-label meaning at all
-    # (treasury/gold/money/upkeep/corruption; "public order"/"control"/"growth" only when
-    # requested_purpose found nothing for the exact phrase) reach the fact-note below.
-    elif not may_act and purpose is None and problem is None and _metric_query(message):
-        metric = _metric_query(message)
-        prompt, ups = build_chat_prompt(rules, state, message, history, journal, prefs,
-                                        "question")
-        fact = _state_metric_fact(state, metric)
-        label = metric.replace("_", " ")
-        if fact:
-            note = f"he's asking about {label} — {fact}; answer directly, do not offer or list buildings"
-        else:
-            note = (f"he's asking about {label}, which is per-region — answer using the "
-                    "per-region numbers already shown above, do not offer or list buildings")
-        act_now = False
-    elif offered and pick_number is not None and pick_idx is None:
-        # A clear pick ATTEMPT ("2") whose number is out of range for what was actually
-        # offered — say so plainly and re-list, rather than silently falling through to an
-        # unrelated path (bounce review, item 6b).
-        building_only = True
-        prompt, ups = build_chat_prompt(rules, state, message, history, journal, prefs,
-                                        "buildings")
-        note = _offer_note(cid, turn, rules, offered,
-                            f"He asked for option {pick_number}, but only {len(offered)} "
-                            "were offered; tell him plainly there is no option that high")
-        act_now = False
-    elif pick_idx is not None and is_q:
-        # A question that happens to name a pick ("which is better, 1 or 2?") never acts —
-        # a question is never an order, on every path (2026-09-16 ruling). The offered list
-        # is kept (not cleared) so a follow-up "2" without a question mark can still pick it.
-        building_only = True
-        prompt, ups = build_chat_prompt(rules, state, message, history, journal, prefs,
-                                        "buildings")
-        note = (f"he asked a question naming option {pick_idx + 1} from the list you "
-                "offered; answer it in your own words, and issue no building command unless "
-                "he then picks one without a question")
-        act_now = False
-    elif pick_idx is not None:
-        picked = offered[pick_idx]
-        _PENDING_OPTIONS = None  # consumed either way — a picked list is not re-offered
-        building_only = True
-        prompt, ups = build_chat_prompt(rules, state, message, history, journal, prefs,
-                                        "buildings")
-        current = _find_option(ups, picked)
-        if current is None:
-            note = (f"he picked option {pick_idx + 1} from the list you offered — "
-                    f"{_dropped_building_label(rules, picked)} — but it is no longer a "
-                    "legal option this turn; say so plainly and offer to look again. "
-                    "Issue no building command")
-        elif _building_already_sent(cid, turn, current):
-            note = _already_sent_phrasing(
-                f"he picked option {pick_idx + 1} — "
-                f"{_dropped_building_label(rules, current)} (slot {current['slot_idx']}) — "
-                "but that already matches a command sent this turn", message)
-            act_now = False  # nothing new may be issued on a duplicate (bounce item 3)
-        else:
-            note = (f"he picked option {pick_idx + 1} from the list you offered — "
-                    f"region={current['region']}, slot={current['slot_idx']}, "
-                    f"building={current['building']}. Issue exactly that command")
-            act_now = True
-            ups = [current]
-            remember_last_candidate(cid, turn, current)
-    elif problem:
-        # An ambiguous or unsupported purpose word (e.g. two purposes named at once, or an
-        # unrecognised recruitment role) — let the model ask him to be specific.
-        prompt, ups = build_chat_prompt(rules, state, message, history, journal, prefs, intent)
-        note = (f"his request named an unclear building purpose ({problem}); present the "
-                "legal purposes (income, growth, public order, recruitment, settlement "
-                "defence) as a short numbered list and ask him to name one. Issue no "
-                "building command")
-        act_now = False
-    elif purpose is not None:
-        building_only = True
-        label = _request_label(purpose)
-        prompt, ups = build_chat_prompt(rules, state, message, history, journal, prefs,
-                                        "buildings", purpose)
-        if not ups:
-            reason = ("reviewed Vanilla purpose labels are unavailable" if labels is None
-                       else f"no legal reviewed {label} building exists this turn")
-            note = reason + ". Say so in your own words; issue no building command"
-            act_now = False
-        else:
-            # EXACTLY ONE LEGAL OPTION SURVIVING THE PURPOSE FILTER EXECUTES AT ONCE — no
-            # "go ahead" needed, whether or not the message read as an explicit order
-            # (2026-09-16 ruling #1: supersedes the old mandatory purpose-then-confirm flow
-            # outright). A message that ALSO names a settlement or building narrows further
-            # (#1's second clause), which only matters when several options still fit.
-            # A QUESTION never triggers this — "which public order building is best here?"
-            # must get an answer, not a command, even with one legal option and even if
-            # allow_commands() somehow said yes (H1 bounce finding: it must not depend on
-            # allow_commands at all, the message's own shape is the guard).
-            narrowed = _narrow_by_target(message, rules, ups)
-            candidates = narrowed if len(narrowed) < len(ups) else ups
-            # Bounce fix (box 16, 2026-09-17): affordability applies to what's OFFERED or
-            # AUTO-ISSUED, checked before either — `candidates` (legality) stays what
-            # `len(candidates) == len(ups)` below compares against.
-            afford = affordable(candidates, state, prefs)
-            if not afford:
-                floor = effective_floor(state, prefs)
-                note = (f"no legal {label} option is affordable right now — treasury "
-                        f"{state.get('treasury', 0)}, reserve {floor}. Tell him to save up; "
-                        "do not list, offer, or issue any building")
-                act_now = False
-            elif len(afford) == 1 and not is_q:
-                u = afford[0]
-                remember_last_candidate(cid, turn, u)
-                if _building_already_sent(cid, turn, u):
-                    note = _already_sent_phrasing(
-                        f"the only legal {label} option — "
-                        f"{_dropped_building_label(rules, u)} (slot {u['slot_idx']}) — "
-                        "already matches a command sent this turn", message)
-                    act_now = False  # nothing new may be issued on a duplicate (bounce item 3)
-                else:
-                    note = (f"exactly one legal {label} option matches his request — "
-                            f"region={u['region']}, slot={u['slot_idx']}, "
-                            f"building={u['building']}. Issue that command")
-                    act_now = True
-                    ups = [u]  # H2: restrict validate()/retry to the option that decided this
-            elif not act_now:
-                # Several options fit (or it was a question) and this wasn't an order. But
-                # if narrowing found NOTHING NEW (candidates is still the full purpose
-                # subset) and the last thing chat() decided on this turn is already sent, a
-                # vague follow-up ("rerun it", "no its not queue") almost certainly means
-                # that, not a fresh request — say so instead of re-listing the same options
-                # (bounce item 6a).
-                lc = last_candidate(cid, turn)
-                if (lc and len(candidates) == len(ups)
-                        and _building_already_sent(cid, turn, lc)):
-                    note = _already_sent_phrasing(
-                        "the last building you considered this turn — "
-                        f"{_dropped_building_label(rules, lc)} (slot {lc['slot_idx']}) — "
-                        "already matches a command sent this turn", message)
-                else:
-                    remember_purpose(cid, turn, purpose)
-                    note = _offer_note(cid, turn, rules, afford,
-                                       f"Several legal {label} options fit and he did not "
-                                       "name one, or asked which is best." if len(afford) > 1
-                                       else f"Only one legal {label} option exists, but this "
-                                       "reads as a question, not an order.")
+    held = load_held(cid, turn)
+    from_yes = False
+    if held is not None:
+        save_held(cid, turn, None, None)  # single use: a yes runs it, anything else drops it
+        answer = _plain_answer(message)
+        from_yes = answer in YES_WORDS
+        close_held_rows(cid, "no" if answer in NO_WORDS else "yes" if from_yes else "other")
+        if answer in NO_WORDS:
+            return record_turn(cid, history, message, "Fine. Nothing sent to the game.", turn)
+    prompt, ups = build_chat_prompt(rules, state, message, history, journal, prefs)
+    confirmed, unconfirmed = [], []
+    try:  # also run by the main loop on each fresh dump; same thread. Never costs the reply.
+        settle_orders(cid, state)
+        confirmed, unconfirmed = untold(cid, state)
+    except Exception as e:
+        print(f"  (order settle failed: {type(e).__name__}: {e})")
+    drop_spent_cheats()
+    if confirmed:  # an order the last reply could not confirm has since landed
+        prompt += "\nConfirmed in the game since the last message: " + "; ".join(confirmed) + "."
+    if unconfirmed:  # never counted as done: the model must not say they happened
+        prompt += ("\nNot confirmed by the game (do not say these happened, and do not guess from another build in progress): " + "; ".join(unconfirmed) + ".")
+    refused = refused_this_turn(cid, turn)
+    needs_yes = [r for r in refused if NEEDS_YES in r]
+    refused = [r for r in refused if NEEDS_YES not in r]
+    if refused:  # plan 2026-11-29 item 2: the model must not re-pick what the game just refused
+        prompt += "\nRefused by the game this turn: " + "; ".join(refused) + "."
+    if needs_yes:  # start_research held for his yes; only these techs may carry confirm=true
+        prompt += ("\nWaiting for his yes this turn: " + "; ".join(needs_yes) + ". If he now says "
+                   "yes, send that same start_research with confirm true; otherwise never set confirm.")
+    confirmable = {m.group(1) for r in needs_yes for m in [_NEEDS_YES_RE.match(r)] if m}
+    global _LAST_TRACE
+    _LAST_TRACE = None
+    started = time.monotonic()
+    looked = []
+    if from_yes:
+        # his yes to held orders: no model call; the held orders go through validate below
+        reply, decision, trace = "As you said.", held["decision"], None
     else:
-        prompt, ups = build_chat_prompt(rules, state, message, history, journal, prefs, intent)
-        narrowed = ()
-        if intent in ("buildings", "both") and ups:
-            # No purpose word at all — a request can still narrow to one legal building by
-            # naming a settlement or the building itself (2026-09-16 #1), with no purpose
-            # word and no "go ahead" required. Never for a question (H1).
-            narrowed = _narrow_by_target(message, rules, ups)
-        if len(narrowed) == 1 and act_now and not is_q:
-            u = narrowed[0]
-            remember_last_candidate(cid, turn, u)
-            if _building_already_sent(cid, turn, u):
-                note = _already_sent_phrasing(
-                    "the option matching his request — "
-                    f"{_dropped_building_label(rules, u)} (slot {u['slot_idx']}) — already "
-                    "matches a command sent this turn", message)
-                act_now = False  # nothing new may be issued on a duplicate (bounce item 3)
-            else:
-                note = (f"exactly one legal option matches his request — "
-                        f"region={u['region']}, slot={u['slot_idx']}, building={u['building']}. "
-                        "Issue that command")
-                ups = [u]  # H2: restrict validate()/retry to the option that decided this
-        elif intent != "skills":
-            # An act marker alone (e.g. a bare "go ahead" with no pending purpose and no
-            # named target), OR a question that happened to contain one (e.g. "what should
-            # i build?"), is not a standing licence to spend on whatever the model dreams
-            # up — the same invariant the old purpose gate enforced, just without a canned
-            # refusal: the model still answers (now with a numbered offer when there is a
-            # concrete list to offer), validate() still drops every command, and nothing
-            # was silently loosened for the undirected case.
-            act_now = False
-            # DEDUPE COLLAPSE FIX (2026-09-16, real Gemini replay): a vague follow-up that
-            # narrows to nothing new, right after the last thing chat() decided on this turn
-            # was already sent, means THAT — but ONLY when the message itself is ABOUT that
-            # order: repeating it (an act marker/confirmation, via `may_act`) or pushing back
-            # on it (_PUSHBACK_RE — "that didn't work", "no it's not queued"). Before this
-            # fix, `len(narrowed) == len(ups)` alone triggered the override — which is ALWAYS
-            # true when only one legal building exists (narrowing is a no-op on a one-item
-            # list), so every follow-up after a single-option order — a genuinely unrelated
-            # question ("whats my upkeep?"), "cancel that" — collapsed to "already sent this
-            # turn" instead of being answered.
-            # REVERT CHECK (executed): restoring the old unconditional
-            # `if (lc and len(narrowed) == len(ups) and ...)` (dropping the `not is_q and
-            # (may_act or pushback)` guard) makes the "whats my upkeep?" test below fail —
-            # the SYSTEM NOTE becomes the bare "already sent" override instead of a normal
-            # answer path with the fact carried as context.
-            # (a cancel-shaped message never reaches this branch at all any more — the
-            # top-of-chat() CANCEL check above takes it first, on every turn, whether or
-            # not anything was sent THIS specific turn; real-Gemini pass 3 finding #1.)
-            lc = last_candidate(cid, turn)
-            lc_sent = bool(lc and intent in ("buildings", "both") and ups
-                           and _building_already_sent(cid, turn, lc))
-            # SAME-TARGET ONLY (real-Gemini pass 3, finding #2): the override must fire only
-            # when the message is about the SAME thing that was sent — "ok build the other
-            # one... the expensive one" was told "that was already sent", which is true of
-            # the cheap one that WAS sent but false by implication about the expensive one he
-            # actually asked for. `_narrow_by_target` finds no name match for vocabulary like
-            # this (nothing in `ups` is literally named "other"/"expensive"), so it falls back
-            # to the FULL set and `len(narrowed) == len(ups)` alone couldn't tell "nothing
-            # named" apart from "he named something else that just isn't a literal building
-            # name". _DIFFERENT_TARGET_RE catches the comparison/alternative words that mean
-            # the latter, and routes to the normal offer/context path instead.
-            # REVERT CHECK (executed): removing `and not _DIFFERENT_TARGET_RE.search(...)`
-            # makes the "the expensive one" test below fail — the reply becomes the bare
-            # already-sent line instead of the offer/context path.
-            if (lc_sent and not is_q and len(narrowed) == len(ups)
-                  and (may_act or _PUSHBACK_RE.search(message or ""))
-                  and not _DIFFERENT_TARGET_RE.search(message or "")):
-                note = _already_sent_phrasing(
-                    "the last building you considered this turn — "
-                    f"{_dropped_building_label(rules, lc)} (slot {lc['slot_idx']}) — already "
-                    "matches a command sent this turn", message)
-            elif intent in ("buildings", "both") and ups:
-                # Bounce fix (box 16, 2026-09-17): same affordability gate as the purpose
-                # branch above — never number/offer an option he cannot afford.
-                afford = affordable(ups, state, prefs)
-                if not afford:
-                    floor = effective_floor(state, prefs)
-                    note = (f"no legal building option is affordable right now — treasury "
-                            f"{state.get('treasury', 0)}, reserve {floor}. Tell him to save "
-                            "up; do not list, offer, or issue any building")
-                else:
-                    intro = ("No purpose or single target was named and several legal building "
-                             "options exist, or he asked which is best.")
-                    if lc_sent:
-                        intro = (f"{_dropped_building_label(rules, lc)} (slot {lc['slot_idx']}) "
-                                 "was already sent this turn (mention that in passing, in the "
-                                 "build queue after the panel refreshes) — but answer what he "
-                                 "actually asked, don't just repeat that it was sent. " + intro)
-                    note = _offer_note(cid, turn, rules, afford, intro)
+        # Hybrid tool use: prefetch inlines the lookups the message plainly needs; the model may
+        # call more (request_with_tools). Lookup tuples join `ups` before K8 and validate().
+        ctx = None
+        extra = []
+        try:
+            ctx = lookup_ctx(rules, state, ups, journal, cid, prefs)
+            prompt, extra, looked = _with_prefetch(prompt, ctx, message)
+        except Exception as e:
+            print(f"  (lookups unavailable: {type(e).__name__}: {e})")
+        interims = [0]
 
-    # COST/COMPARISON QUESTIONS (box 13, real-Gemini pass 2, findings #5/#7): "whats the
-    # cheapest option overall" went unanswered even with costs printed right in the option
-    # list, and "whats the most expensive one" got two INVENTED buildings and a fake region
-    # name back instead. Whenever a note already lists real options (built by _offer_note,
-    # which always shows each one's cost) and the message is asking about cost, tell the
-    # model plainly to answer FROM that exact list and invent nothing else.
-    if note and is_q and COST_QUESTION_RE.search(message or ""):
-        note += ("; he is asking about cost or which option is cheapest/most expensive — "
-                 "answer directly using ONLY the costs already listed above, and name "
-                 "nothing that is not in that list, instead of just re-listing them and "
-                 "asking him to pick")
+        def _interim(labels):
+            """Contract v1 live status: "<token>~N" with an @@status line, while a lookup round
+            runs. Never stored; skipped with no token (tests, eval) or no reply file."""
+            if not token or not CHAT_REPLY:
+                return
+            interims[0] += 1
+            body = render_transcript(history + [{"you": message, "alfred": ""}])
+            body += "\n@@status Looking up " + lookups.ascii_line(", ".join(labels), 60) + "..."
+            inplace_write(CHAT_REPLY, f"{token}~{interims[0]}\n{stamp_reply(body, cid)}\n")
 
-    # BACK-REFERENCES WITHIN A TURN (box 13, real-Gemini pass 2, finding #6): "the cheap
-    # one", "how much was that again", "same for the other province" all went unresolved
-    # because whatever WAS offered earlier this turn was nowhere in the prompt for a message
-    # that didn't itself trigger a fresh offer. Whenever an offer is still standing for this
-    # exact campaign+turn and this turn's note isn't ALREADY a fresh numbered re-offer of it
-    # (spotted by the "1) " line _offer_note always starts with), carry it forward as labelled
-    # context so the model can resolve a reference to it even off the pick shortcut.
-    _standing_offer = pending_options(cid, turn)
-    if _standing_offer and not (note and re.search(r"(?:^|\n)1\) ", note)):
-        backref = ("options offered earlier this turn: " + "; ".join(
-            f"{i + 1}) {_describe_option(rules, u)}" for i, u in enumerate(_standing_offer)))
-        note = (note + "; " + backref) if note else backref
+        system = chat_system(perms)
+        reply, decision, err = _chat_call(prompt, ctx=ctx, on_round=_interim, system=system)
+        trace = _LAST_TRACE
+        if err:
+            return record_turn(cid, history, message, err, turn)
+        if trace:
+            looked += [x["label"] for x in trace["lookups"] if not x["error"]]
+            extra += trace.get("tuples") or []
+        ups = lookups.merge_offers(ups, extra)
+        decision = _intent_gate(decision)  # before the K8 retry: a question never earns one
 
-    if note:
-        prompt += "\n\nSYSTEM NOTE: " + note.rstrip(".") + "."
-
-    reply, decision, err = _chat_call(prompt)
-    if err:
-        return record_turn(cid, history, message, err, turn)
-
-    # CALL BUDGET (box 13 follow-up, item 5, coordinator-measured "4-call stacking path"): up
-    # to four DIFFERENT re-asks could each fire off the same turn — cost/superlative
-    # hallucination, the mismatch retry, the FALSE_CLAIM dropped-reason re-ask, and
-    # _strip_false_completion_claims's own internal re-ask. Capped here at 3 model calls total
-    # per turn (the first call, plus at most 2 more) — the mismatch retry stays its own
-    # reserved slot in practice (it is the only one that ever fires before validate()), and
-    # every other re-ask below checks `calls < 3` before spending the shared second slot.
-    # REVERT CHECK (executed): dropping the `calls < 3` guards (and passing `prompt=prompt`
-    # unconditionally to _strip_false_completion_claims) lets the item-5 stacking test below
-    # make 4 calls again instead of 3.
-    calls = 1
-
-    # COST-QUESTION QUALITY GUARD (box 13, pass 2 finding #5 + pass 3 finding #3/#9): the note
-    # above tells the model to answer only from the real list and to name the true max/min,
-    # but a system prompt is a request the model can still miss — this is the enforcement.
-    # Combined into ONE possible re-ask (never two) covering both an invented building/price
-    # AND a superlative question whose reply omits the actual cheapest/priciest option.
-    # REVERT CHECK (executed): skipping this block (never re-asking) makes the hallucinated-
-    # building test below fail — the invented "Archive"/"Shrine of Asuryan" text survives.
-    if (calls < 3 and is_q and COST_QUESTION_RE.search(message or "") and _standing_offer
-            and (_reply_has_unlisted_building(reply, rules, _standing_offer)
-                 or _reply_misses_superlative(reply, rules, _standing_offer, message))):
-        retry_prompt = (prompt + "\n\nSYSTEM NOTE: your last answer either named a building, "
-                         "region, or price that is not in the list above, or missed the "
-                         "actual cheapest/most expensive option among them. Only those "
-                         "options exist this turn — answer again using ONLY them, name the "
-                         "real cheapest/most expensive one if he asked for it, and invent "
-                         "nothing else.")
-        reply2, decision2, err2 = _chat_call(retry_prompt)
-        calls += 1
-        if not err2 and reply2:
-            reply, decision = reply2, decision2
-
-    if calls < 3 and act_now and ups:
-        # ONE RETRY, kept exactly as before: give the model one chance to correct a tuple
-        # that doesn't match an enumerated option before falling through to validate(), which
-        # is the real backstop either way — an illegal tuple never survives it regardless.
+        # K8: ONE retry when a proposed building tuple matches no printed option, against the
+        # same full list; validate() is the backstop either way.
         legal = {(u["region"], u["slot_idx"], u["building"]) for u in ups}
-        proposed = [b for b in (decision.get("buildings") or []) if isinstance(b, dict)]
-        if proposed and any((b.get("region"), b.get("slot_idx"), b.get("building")) not in legal
-                             for b in proposed):
-            retry_prompt = (prompt + "\n\nRETRY: Copy one exact printed (region, slot, "
-                            "building) tuple; do not derive a region key. Return one such "
-                            "building, or no buildings.")
-            reply2, decision2, err2 = _chat_call(retry_prompt)
-            calls += 1
+
+        def _is_legal(b):
+            try:
+                return (b.get("region"), b.get("slot_idx"), b.get("building")) in legal
+            except TypeError:  # a list-valued field is unhashable: not a legal tuple
+                return False
+        proposed = _list_of_dicts(decision.get("buildings"))
+        if proposed and not all(_is_legal(b) for b in proposed) and not _k8_fits(started, trace):
+            print("  K8 retry skipped: it would pass the time budget; validate() drops the bad tuple")
+        elif proposed and not all(_is_legal(b) for b in proposed):
+            reply2, decision2, err2 = _chat_call(
+                prompt + "\n\nRETRY: Copy one exact printed (region, slot, building) tuple; do not "
+                "derive a region key. Return such buildings, or no buildings.", system=system)
             if not err2:
                 reply, decision = reply2, decision2
 
+    decision = _intent_gate(decision)
+    # C3 (review 2026-11-30): lowering the dial by chat applies at once; raising it above 3
+    # (Alfred spending on his own each turn) is held for his yes like any held order.
+    got_prefs, dial_hold = decision.get("prefs"), None
+    if not from_yes and isinstance(got_prefs, dict):
+        a = got_prefs.get("autonomy")
+        if (isinstance(a, int) and not isinstance(a, bool) and 3 < a <= 5
+                and a > clamp_autonomy(prefs.get("autonomy"))):
+            dial_hold = a
+            got_prefs = {k: v for k, v in got_prefs.items() if k != "autonomy"}
+    prefs_asked, (prefs, pref_note) = prefs, apply_model_prefs(cid, got_prefs, prefs)
     dropped = []
-    cmds = validate(decision, rules, state, ups, prefs, act_now, building_only=building_only,
-                     dropped=dropped)
-    if cmds:
-        # DEDUPE against what THIS campaign+turn already sent (real Gemini replay, owner-
-        # reported: seven copies of the same building landed in one turn). Applies uniformly
-        # after validate() so it catches every path, not just the ones above that could
-        # check a single known candidate in advance.
-        dup_keys = _already_sent(cid, turn, cmds)
-        if dup_keys:
-            for c in cmds:
-                if _cmd_key(c) in dup_keys:
-                    print(f"  DROP {c['kind']} (already sent this turn): "
-                          f"{c.get('skill') or c.get('building')}")
-            cmds = [c for c in cmds if _cmd_key(c) not in dup_keys]
-    # FALSE_CLAIM FIX (real Gemini replay): validate() dropping a command (reserve floor,
-    # a switched-off capability, an illegal building/skill) is silent from the model's own
-    # side — it already wrote "ordered"/"sending" before validate() ever ran. Re-ask ONCE
-    # with the real reason(s) so the reply the player sees says what actually happened,
-    # instead of leaving the earlier (now false) claim to survive un-contradicted.
-    # REVERT CHECK (executed): skipping this block (keeping `reply` from the first _chat_call
-    # untouched whenever `dropped`) makes the reserve-floor/capability-off/illegal-skill
-    # FALSE_CLAIM tests below fail — the reply keeps its "ordered"/"sending" wording instead
-    # of naming the drop reason.
-    if calls < 3 and dropped:
-        reasons = "; ".join(f"{d['label']} — {d['reason']}" for d in dropped)
-        sent_note = (" " + _issued_summary(cmds, rules)) if cmds else ""
-        retry_prompt = (prompt + "\n\nSYSTEM NOTE: the following was NOT sent this turn — "
-                         + reasons + "." + sent_note + " Tell him plainly what was not done "
-                         "and the REAL reason above, in your own words, without claiming it "
-                         "was ordered, without proposing a substitute he did not ask for, and "
-                         "without inventing a different (in-game) reason — use the real one "
-                         "given here even if it names a setting rather than a game rule.")
-        reply2, _decision2, err2 = _chat_call(retry_prompt)
-        calls += 1
-        if not err2 and reply2:
-            reply = reply2
+    # buildings and skills see this answer's settings (a raised floor binds at once, as before);
+    # the dial is the one he had when he typed, so an answer cannot move it and use it at once
+    cmds = validate(decision, rules, state, ups, dict(prefs, autonomy=prefs_asked.get("autonomy")),
+                    dropped=dropped)
+    acts = validate_actions(decision, rules, state, prefs_asked, dropped, confirmable,
+                            [k for k, v in clamp_caps(prefs.get("capabilities")).items() if v])
+    cmds = _dedupe_sent(rules, state, cid, turn, cmds, dropped)
+    cmds += acts  # idempotent in the chunk ("already"), so no cross-message dedupe
+    held_labels = []
+    if not from_yes:
+        # dial step 2 holds every order; a cheat is held at EVERY step (his 15:07 ruling: each
+        # confirmed in chat before it runs). A research carrying a surviving confirm IS his yes
+        # (to the game's needs-yes): not held again.
+        step2 = permissions(prefs_asked)["hold"]
+        hold = [c for c in cmds if c.get("kind") in CHEAT_KINDS
+                or (step2 and not (c.get("kind") == "research" and c.get("confirm")))]
+        if hold or dial_hold:
+            held_labels = [_cmd_label(rules, state, c) + (" (cheat)" if c.get("kind") in CHEAT_KINDS else "")
+                           for c in hold]
+            held_decision = _as_decision(hold)
+            if dial_hold:
+                held_labels.append(f"Alfred's dial to step {dial_hold} ({AUTONOMY_STEPS[dial_hold]})")
+                held_decision["prefs"] = {"autonomy": dial_hold}
+            save_held(cid, turn, held_decision, held_labels)
+            print(f"  HELD for his yes: {'; '.join(held_labels)}")
+            cmds = [c for c in cmds if c not in hold]
     reply = _delint_keys(rules, state, reply)
-    # CONTRADICTION FIX (real Gemini replay, "rerun it"): nothing was actually sent this
-    # turn, so any sentence CLAIMING one was — the model's own text, not ours — must not
-    # reach the player as if it were true. `prompt=None` once the call budget is spent
-    # disables its own internal re-ask (see the CALL BUDGET note above) — it still strips
-    # what it can locally either way.
-    reply = _strip_false_completion_claims(reply, cmds, prompt if calls < 3 else None)
-    if pref_note:
-        reply = _cap_reply(reply + " " + pref_note)  # never store a preference silently
-    if cmds:  # don't clobber a sweep's not-yet-executed commands with an empty chat write
-        write_commands(skill_cmds_as_exec(cmds), cid, turn)
-    # THE CHAT PATH NEVER JOURNALLED. It has always READ the journal (load_journal above) but
-    # never written one, so every build ordered through the chat window was missing from the
-    # campaign's own record — and since the economics summary attributes value using that
-    # list, chat-issued builds were invisible to the only measurement of what a building was
-    # worth. Worse, a row is created only when this is called: an owner who uses the chat
-    # window rather than sweeps could never reach the 3-sample floor, leaving Alfred's memory
-    # structurally empty. Recorded unconditionally, so a turn spent talking still leaves a
-    # treasury/income sample behind.
-    journal_record(cid, state, cmds)
+    results = _send_orders(rules, state, cid, turn, cmds, dropped)
+    if held_labels and not from_yes and hold:
+        journal_record(cid, state, [], held_rows(rules, state, hold))  # the log shows held orders too
+    held_line = ("Needs your yes: " + "; ".join(held_labels) + (". Say yes to send it." if hold else ". Say yes to set it.")
+                 if held_labels else "")
+    tail = " ".join(x for x in (held_line, _outcome_line(cmds, dropped, rules, state, results), pref_note,
+                                mct_note) if x)
     for c in cmds:
-        print(f"  CMD {c['kind']}: {c.get('skill') or c.get('building')} — {c['why']}")
-    # Don't repeat what Alfred already said, and don't add a Python-authored "No orders
-    # issued." on top of his own text — he already says so, in his own words, whenever
-    # nothing was sent. The summary earns its place only when something REAL happened.
-    summary = _issued_summary(cmds, rules) if cmds else ""
-    full = (reply + " " + summary) if summary else reply
-    print(f"chat done: {len(cmds)} commands written")
-    return record_turn(cid, history, message, full, turn)
+        print(f"  CMD {c['kind']}: {c.get('skill') or c.get('building') or _cmd_label(rules, state, c)} — {c['why']}")
+    print(f"chat done: {len(cmds)} commands written, elapsed={time.monotonic() - started:.1f}s from the first model call")
+    transcript = record_turn(cid, history, message, (reply + "\n" + tail) if tail else reply, turn)
+    block, reply_line = control_block(rules, state, cmds, dropped, results, looked, needs_yes, reply,
+                                      decision.get("intent"), prefs=prefs, held=held_labels,
+                                      unconfirmed=unconfirmed)
+    try:
+        mark_told(cid)  # after the reply that names them, so an error reply does not lose them
+    except Exception as e:
+        print(f"  (order log not updated: {e})")
+    return with_control(transcript, block, reply_line)
+
 
 
 def _build_mismatch_message(expected):
@@ -5266,7 +6931,7 @@ def _disarm_setup_request():
     cleared in place at startup and never parsed; apply_setup_request stays importable
     as a plain function for Box 3."""
     try:
-        cur = open(SETUP_REQUEST).read() if os.path.exists(SETUP_REQUEST) else None
+        cur = open(SETUP_REQUEST, encoding="utf-8", errors="replace").read() if os.path.exists(SETUP_REQUEST) else None
     except OSError:
         return
     if cur not in (None, "", "init"):
@@ -5329,8 +6994,12 @@ def _start_webui(stop_fn):
         return
     _WEBUI_STARTED = True
     try:
+        extra = {"save_reserve_fn": save_reserve}
+        # the settings page's save; passed only once the page builder's webui.start takes it
+        if "save_prefs_fn" in inspect.signature(webui.start).parameters:
+            extra["save_prefs_fn"] = save_prefs_from_page
         webui.start(data_dir(ROOT), save_setup, stop_fn, ready_status,
-                    dashboard_snapshot, test_model, forget_api_key)
+                    dashboard_snapshot, test_model, forget_api_key, **extra)
     except Exception as e:
         print(f"webui failed to start: {e}")
 
@@ -5343,6 +7012,8 @@ def _run_companion(sleep=time.sleep, wait_seconds=30, stop_fn=None):
     Catches Exception, not just SetupError: with no launchd KeepAlive an uncaught error
     here is a silent death, not a restart. The message is only printed when it changes,
     so a stuck refusal does not spam the log once per 30s forever."""
+    global STATUS_FILE
+    STATUS_FILE = os.path.join(data_dir(ROOT), "alfred-status.json")
     _start_webui(stop_fn)
     last_message = None
     while True:
@@ -5369,6 +7040,12 @@ def main():
         return
     if "--companion" in sys.argv:
         return _run_companion()
+    if "--probe-report" in sys.argv:  # after he types /probe in game: print the docs-ready summary
+        i = sys.argv.index("--probe-report")
+        path = sys.argv[i + 1] if len(sys.argv) > i + 1 else _mod_log()
+        with open(path, encoding="utf-8", errors="replace") as f:
+            print(probe_report(f.read()))
+        return
     try:
         rules = _startup()
     except SetupError as e:
@@ -5410,25 +7087,47 @@ def answer_chat(rules, message, token=None):
     return stamp_reply(reply, _CHAT_CID)
 
 
+def settle_on_fresh_dump(last):
+    """Main loop, once a tick: when the state dump's mtime moved, settle the order rows against
+    it (contract 2026-11-30 gap 1). Same thread as chat; never the web thread. A torn read is
+    retried next tick (the mtime is not taken as seen). -> the mtime now seen."""
+    try:
+        m = os.path.getmtime(STATE) if STATE and os.path.exists(STATE) else None
+    except OSError:
+        return last
+    if m is None or m == last:
+        return last
+    state = read_state()
+    if not isinstance(state, dict):
+        return last
+    try:
+        settle_orders(campaign_id(state), state, m)
+    except Exception as e:  # a settle bug must never cost a chat or a sweep
+        print(f"order settle failed, continuing: {type(e).__name__}: {e}")
+    return m
+
+
 def _run_loop(rules):
     print(f"AI General daemon. Exchange: {EXCHANGE}")
     print("ENTER = admin sweep, or click 'AI Sweep' in-game. Ctrl-C quits.")
     # stale token already on disk at boot is a baseline, not a fresh request (mirrors
     # the mod's own first/baseline handling of TRIGGER in aigen.lua's poll())
     try:
-        last_request = open(SWEEP_REQUEST).read() if os.path.exists(SWEEP_REQUEST) else None
+        last_request = open(SWEEP_REQUEST, encoding="utf-8", errors="replace").read() if os.path.exists(SWEEP_REQUEST) else None
     except OSError:
         last_request = None
     try:
-        last_chat_request = open(CHAT_REQUEST).read() if os.path.exists(CHAT_REQUEST) else None
+        last_chat_request = open(CHAT_REQUEST, encoding="utf-8", errors="replace").read() if os.path.exists(CHAT_REQUEST) else None
     except OSError:
         last_chat_request = None
     stdin_live = _stdin_watchable()  # False once stdin hits EOF (e.g. Ctrl-D, or
     # backgrounded with no tty) — readline() then returns "" forever and select()
     # reports it readable forever too, which would busy-loop firing real sweep() LLM
     # calls. Also False up front whenever stdin can't be select()ed at all (see above).
+    last_dump = None  # first tick settles whatever dump is on disk
     while True:
         did_sweep = False
+        last_dump = settle_on_fresh_dump(last_dump)
         try:
             poll_executed()  # before any chat/sweep can block the loop
             watch = [sys.stdin] if stdin_live else []
@@ -5443,7 +7142,7 @@ def _run_loop(rules):
                 if not watch:
                     time.sleep(1.0)  # no stdin to select on; keep the 1s poll cadence
                 try:
-                    cur = open(SWEEP_REQUEST).read() if os.path.exists(SWEEP_REQUEST) else None
+                    cur = open(SWEEP_REQUEST, encoding="utf-8", errors="replace").read() if os.path.exists(SWEEP_REQUEST) else None
                 except OSError:
                     continue  # torn read mid-write by the game; retry next tick
                 if cur != last_request:
@@ -5451,7 +7150,7 @@ def _run_loop(rules):
                     print("sweep requested from in-game button")
                     did_sweep = True
                 try:
-                    chat_cur = (open(CHAT_REQUEST).read()
+                    chat_cur = (open(CHAT_REQUEST, encoding="utf-8", errors="replace").read()
                                 if os.path.exists(CHAT_REQUEST) else None)
                 except OSError:
                     chat_cur = None  # torn read; retry next tick (don't touch last_chat_request)
@@ -5470,6 +7169,15 @@ def _run_loop(rules):
         except KeyboardInterrupt:
             print("bye")
             return
+        except Exception:
+            # one bad iteration (a decode error, a torn file) must not end the companion
+            print("loop iteration failed, continuing:\n" + traceback.format_exc())
+            try:
+                time.sleep(1.0)  # normal poll interval: no hot crash loop
+            except KeyboardInterrupt:
+                print("bye")
+                return
+            continue
         if not did_sweep:
             continue
         try:

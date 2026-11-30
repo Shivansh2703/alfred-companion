@@ -409,7 +409,7 @@ class StdinSelectWindowsBlocker(unittest.TestCase):
             def _forbidden_select(*a, **k):
                 raise AssertionError("select.select() must not be called under win32/pythonw")
 
-            class _StopLoop(Exception):
+            class _StopLoop(BaseException):  # not Exception: _run_loop now survives those
                 pass
 
             calls = []

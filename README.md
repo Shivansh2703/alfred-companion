@@ -9,8 +9,7 @@ talks to the model on the mod's behalf, and does nothing else.
 - **What it is**: a background app plus the game mod. Vanilla campaigns only today.
 - **What it needs from you**: a free Gemini API key (or a local Ollama model — no key, nothing
   leaves your machine).
-- **What it sends**: see "What Alfred sends" below — a short state summary per turn, nothing
-  else.
+- **What it sends**: Each chat sends Google your message, the recent conversation, a summary of your campaign state and Alfred's notes on this campaign. See "What Alfred sends to Google" below.
 
 ## Install on Mac
 
@@ -47,9 +46,10 @@ log file, or the chat transcript.
 
 ## What Alfred sends to Google
 
-Every chat message or campaign sweep sends a short summary to Google's Gemini API: your
-faction, treasury, income and upkeep, your settlements and building slots, your characters and
-skills, and your wars and armies. Google's free tier may use this content to improve their
+Each chat sends Google your message, the recent conversation, a summary of your campaign state and Alfred's notes on this campaign.
+
+The campaign state summary covers your faction, treasury, income and upkeep, your settlements
+and building slots, your characters and skills, and your wars and armies. Google's free tier may use this content to improve their
 products. Ollama, if you use it instead, never leaves this computer.
 
 ## If the game says Alfred isn't running

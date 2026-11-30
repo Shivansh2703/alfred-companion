@@ -140,7 +140,7 @@ def start_companion(pkg_dir=None, environ=None, popen=subprocess.Popen):
     flags = (getattr(subprocess, "DETACHED_PROCESS", 0) |
              getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
     with open(log_path, "a", encoding="utf-8") as log:
-        proc = popen([pythonw, daemon_script, "--companion"], cwd=pkg_dir,
+        proc = popen([pythonw, "-X", "utf8", daemon_script, "--companion"], cwd=pkg_dir,
                       creationflags=flags, close_fds=True,
                       stdin=subprocess.DEVNULL, stdout=log, stderr=log)
     pid_file = pid_path(environ)

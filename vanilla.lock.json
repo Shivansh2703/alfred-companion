@@ -3,13 +3,13 @@
   "preset": "vanilla",
   "profile": "vanilla",
   "rules_path": "data/rules.json",
-  "rules_sha256": "5b67a60b0f570d997a4028d5937f548706463b913e11def6a383eeff2f24017f",
-  "game_build_id": "25509431",
+  "rules_sha256": "cd9c3535cc9d7ef11a999bc75f492c77d1ca59673aaaa3c2ece1764b8b9c1305",
+  "game_build_id": "26810549",
   "game_major_version": "9",
   "labels": {
     "path": "data/purpose_labels_vanilla.json",
-    "sha256": "63cc46fb8e0be303684142bb157f638e3ee4e687afb3e40e558a3b3ae69f1442",
-    "rulebook_sha256": "5b67a60b0f570d997a4028d5937f548706463b913e11def6a383eeff2f24017f",
+    "sha256": "ad57ed383bf9312583dacc9d08d3f7badd28be597eac077bd9d69c91e6dc178d",
+    "rulebook_sha256": "cd9c3535cc9d7ef11a999bc75f492c77d1ca59673aaaa3c2ece1764b8b9c1305",
     "review_status": "reviewed_offline_independent_approved"
   }
 }

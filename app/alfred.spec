@@ -18,7 +18,7 @@ datas = [
 ]
 a = Analysis([str(ROOT / "app" / "alfred_app.py")], datas=datas,
              pathex=[str(ROOT), str(ROOT / "daemon")], binaries=[],
-             hiddenimports=["uuid", "paths", "aigen", "webui"])
+             hiddenimports=["uuid", "paths", "aigen", "webui", "lookups"])
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, exclude_binaries=True, name="Alfred", console=False)
 app = BUNDLE(COLLECT(exe, a.binaries, a.datas, name="Alfred"),
